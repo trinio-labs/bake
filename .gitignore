@@ -7,3 +7,4 @@ target
 lcov.info
 
 .DS_Store
+.worktrees/

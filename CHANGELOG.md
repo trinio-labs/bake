@@ -1,5 +1,15 @@
 # Bake
 
+## Unreleased
+
+Every change below alters how recipe commands behave for every user, whatever the project's configuration.
+
+### Changed
+
+- **Cancelling stops running recipe commands** - Ctrl-C, a SIGTERM to bake (as `kill <pid>` sends) and a recipe failure with `fastFail` on now stop every running recipe command together with every process left in its process group. Bake sends each group SIGTERM, sends SIGKILL 5 seconds later to any group that still has a process (even when the command itself has already exited), and waits for the commands to end before it exits non-zero. If processes bake may not signal are still left in a group 5 seconds after that, bake prints a warning naming the group and exits. Recipes that have not started by then never start. In v2.4.0 a SIGTERM or a fast-fail left commands running. A process that moves itself out of the command's process group, such as a daemon, is not stopped.
+- **Recipe commands run in their own process group** - Each recipe command, and the processes it starts, now runs in a process group of its own rather than in bake's, so a Ctrl-C at the terminal reaches only bake, which then stops the commands as described above.
+- **Standard input of recipe commands** - A recipe command reads an empty standard input when bake's own standard input is a terminal, so a command can no longer stop on a terminal read, and inherits bake's standard input otherwise, so input piped into bake still reaches it.
+
 ## v2.4.0 - 2026-11-24
 
 ### Added

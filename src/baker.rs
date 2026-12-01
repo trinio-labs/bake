@@ -1,10 +1,13 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
+    io::{IsTerminal, Write},
+    os::unix::process::{CommandExt, ExitStatusExt},
     path::PathBuf,
-    sync::{Arc, Mutex},
-    time::Instant,
+    process::{ExitStatus, Stdio},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::{Duration, Instant},
 };
-use tokio::sync::{Semaphore, broadcast};
+use tokio::sync::{Semaphore, broadcast, oneshot};
 
 use anyhow::bail;
 use console::{Color, style};
@@ -13,7 +16,8 @@ use log::debug;
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader},
     process::{ChildStderr, ChildStdout},
-    task::JoinSet,
+    signal::unix::{Signal, SignalKind, signal},
+    task::{JoinHandle, JoinSet},
 };
 
 use crate::{
@@ -79,7 +83,10 @@ pub async fn bake(
     let execution_results: Arc<Mutex<BTreeMap<String, RunStatus>>> =
         Arc::new(Mutex::new(BTreeMap::new()));
 
-    let (cancel_tx, _) = broadcast::channel(1); // Used for Ctrl+C and fast_fail signalling.
+    let commands = Arc::new(Commands::new()); // Also signals Ctrl+C and fast_fail to the tasks.
+    // Listened to for the whole run, so a signal between levels is not lost.
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
     let mut overall_success = true;
 
     for (level_idx, level_recipes) in execution_plan.into_iter().enumerate() {
@@ -102,11 +109,8 @@ pub async fn bake(
             let results_clone = execution_results.clone();
             let semaphore_clone = semaphore.clone();
             let recipe_hashes_clone = recipe_hashes.clone();
-
-            // Clone the sender for this specific task.
-            // The task will use this cloned sender to create its own receivers.
-            let cancel_tx_clone_for_task = cancel_tx.clone();
-            let mut task_outer_cancel_rx = cancel_tx_clone_for_task.subscribe();
+            let commands_clone = commands.clone();
+            let mut task_outer_cancel_rx = commands.cancel_tx.subscribe();
 
             level_join_set.spawn(async move {
                 let recipe_fqn = recipe_to_run.full_name();
@@ -148,8 +152,8 @@ pub async fn bake(
                         arc_cache_clone,
                         recipe_hashes_clone,
                         semaphore_clone,
+                        commands_clone,
                         progress_bar_for_manage, // Pass the clone that can be moved
-                        cancel_tx_clone_for_task.subscribe(), // Use cloned sender to subscribe
                     ) => status,
                 };
 
@@ -163,17 +167,16 @@ pub async fn bake(
 
         // Level processing loop: Simplified select! and centralized fast-fail logic.
         let mut level_failed_due_to_error_or_panic = false;
+        // Written only once the level's commands are no longer running.
+        let mut task_panics = Vec::new();
         while let Some(join_result) = tokio::select! {
             biased;
-            // Prefer checking for Ctrl+C first only if not already fast-failing.
-            _ = tokio::signal::ctrl_c(), if !level_failed_due_to_error_or_panic || !project.config.fast_fail => {
-                println!("Ctrl+C received, attempting to shut down gracefully...");
-                cancel_tx.send(()).ok(); // Signal all tasks to cancel.
-                level_join_set.abort_all(); // Abort all tasks in the current level.
-                // Drain the join set to allow tasks to clean up.
-                debug!("Draining tasks after Ctrl+C for level {level_idx}...");
-                while level_join_set.join_next().await.is_some() {}
-                debug!("Finished draining tasks after Ctrl+C for level {level_idx}.");
+            // Prefer a cancel signal over the next completed task.
+            _ = cancel_requested(&mut interrupt, &mut terminate) => {
+                let unstopped = cancel_level(&commands, &mut level_join_set).await;
+                // Ignores a failed write: bake exits non-zero either way.
+                let _ = writeln!(std::io::stdout(), "Cancel requested, stopped running recipes.");
+                report_level_problems(&task_panics, &unstopped);
                 bail!("Bake process cancelled by user.");
             },
             // Then, process the next completed task.
@@ -185,11 +188,6 @@ pub async fn bake(
                     if recipe_final_status.status == Status::Error {
                         overall_success = false;
                         level_failed_due_to_error_or_panic = true;
-                        if project.config.fast_fail {
-                            cancel_tx.send(()).ok(); // Signal other tasks.
-                            level_join_set.abort_all(); // Abort remaining tasks in this level.
-                            // No immediate bail here; drain and then bail after the loop.
-                        }
                     }
                 }
                 Err(join_err) => {
@@ -197,27 +195,26 @@ pub async fn bake(
                     if !join_err.is_cancelled() {
                         overall_success = false;
                         level_failed_due_to_error_or_panic = true;
-                        eprintln!("A baking task panicked: {join_err}");
-                        if project.config.fast_fail {
-                            cancel_tx.send(()).ok();
-                            level_join_set.abort_all();
-                            // No immediate bail here; drain and then bail after the loop.
-                        }
+                        task_panics.push(format!("A baking task panicked: {join_err}"));
                     }
                 }
             }
-            // If fast_fail is enabled and an error/panic occurred, break to drain and then bail.
+            // If fast_fail is enabled and an error/panic occurred, stop the level and bail.
             if level_failed_due_to_error_or_panic && project.config.fast_fail {
                 break;
             }
         }
-        debug!("Finished processing level {level_idx} tasks. Draining any remaining...");
-        // Drain any remaining tasks (e.g., if fast_fail broke the loop or all tasks completed normally)
-        while level_join_set.join_next().await.is_some() {}
-        debug!("All tasks for level {level_idx} drained.");
+        debug!("Finished processing level {level_idx} tasks.");
 
         // Centralized fast-fail bail for the current level.
-        if project.config.fast_fail && !overall_success {
+        let fast_failed = project.config.fast_fail && !overall_success;
+        let unstopped = if fast_failed {
+            cancel_level(&commands, &mut level_join_set).await
+        } else {
+            Vec::new()
+        };
+        report_level_problems(&task_panics, &unstopped);
+        if fast_failed {
             handle_fast_fail_for_level(&execution_results, level_idx)?;
         }
     }
@@ -226,6 +223,207 @@ pub async fn bake(
     process_final_results(&execution_results, overall_success)?;
 
     Ok(())
+}
+
+/// How long a cancelled run's commands have to stop after SIGTERM before whatever remains in
+/// their process groups is killed with SIGKILL.
+const CANCEL_GRACE: Duration = Duration::from_secs(5);
+
+/// How often a cancelled run checks whether its commands have stopped.
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Resolves when bake receives SIGINT (Ctrl-C) or SIGTERM.
+async fn cancel_requested(interrupt: &mut Signal, terminate: &mut Signal) {
+    tokio::select! {
+        _ = interrupt.recv() => {}
+        _ = terminate.recv() => {}
+    }
+}
+
+/// Cancels the run at the current level, on SIGINT, SIGTERM or a fast-fail.
+///
+/// No command starts from now on and the level's recipe tasks are aborted. The process group
+/// of every command whose recipe is in progress gets SIGTERM. Once [`CANCEL_GRACE`] has passed,
+/// each of those groups that still has a process gets SIGKILL, whether or not the command
+/// itself has exited, since a process it started can outlive it. Waits up to another
+/// [`CANCEL_GRACE`] for those groups to empty, then returns the ones that still have processes
+/// bake may not signal. Returns once the exit of every command the run started has been
+/// reported, so no reaper thread outlives bake.
+///
+/// Writes nothing, so a stalled reader of bake's output cannot hold up stopping the commands;
+/// the caller reports once this returns.
+async fn cancel_level(commands: &Commands, tasks: &mut JoinSet<RunStatus>) -> Vec<libc::pid_t> {
+    let mut groups = commands.stop_starting();
+    tasks.abort_all();
+
+    // A group found empty is dropped as soon as it is found: it never refills, and its id may
+    // be reused.
+    groups.retain(|&pgid| signal_group(pgid, libc::SIGTERM));
+    wait_for_groups_to_empty(&mut groups).await;
+    groups.retain(|&pgid| signal_group(pgid, libc::SIGKILL));
+    wait_for_groups_to_empty(&mut groups).await;
+
+    // The commands are bake's own children, so SIGKILL has reached every one still running.
+    while !commands.all_exited() {
+        tokio::time::sleep(CANCEL_POLL_INTERVAL).await;
+    }
+    while tasks.join_next().await.is_some() {}
+    groups
+}
+
+/// Writes to stderr what went wrong while a level ran or was cancelled: each recipe task that
+/// panicked and each process group a cancel could not empty. Called only once the level's
+/// commands are no longer running, so a stalled reader of stderr cannot delay stopping them.
+/// A failed write is ignored.
+fn report_level_problems(task_panics: &[String], unstopped_groups: &[libc::pid_t]) {
+    let mut stderr = std::io::stderr();
+    for message in task_panics {
+        let _ = writeln!(stderr, "{message}");
+    }
+    if !unstopped_groups.is_empty() {
+        let ids: Vec<String> = unstopped_groups
+            .iter()
+            .map(|pgid| pgid.to_string())
+            .collect();
+        let _ = writeln!(
+            stderr,
+            "Warning: bake could not stop the processes left in process group(s) {}.",
+            ids.join(", ")
+        );
+    }
+}
+
+/// Waits up to [`CANCEL_GRACE`] for every process group in `groups` to empty, dropping each
+/// one found empty.
+async fn wait_for_groups_to_empty(groups: &mut Vec<libc::pid_t>) {
+    let deadline = Instant::now() + CANCEL_GRACE;
+    while !groups.is_empty() && Instant::now() < deadline {
+        tokio::time::sleep(CANCEL_POLL_INTERVAL).await;
+        groups.retain(|&pgid| signal_group(pgid, 0));
+    }
+}
+
+/// Sends `signal` to process group `pgid`; signal 0 only checks the group. Returns `false`
+/// once no process is left in the group (`ESRCH`), which is not an error. A group whose only
+/// processes are unreaped zombies still exists (macOS answers `EPERM` for it).
+fn signal_group(pgid: libc::pid_t, signal: libc::c_int) -> bool {
+    // SAFETY: killpg has no memory-safety preconditions.
+    let sent = unsafe { libc::killpg(pgid, signal) } == 0;
+    sent || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+/// The recipe commands a run has started, shared by the recipe tasks that start them and by
+/// [`cancel_level`], which stops them.
+struct Commands {
+    state: Mutex<CommandsState>,
+    /// Tells recipe tasks the run is cancelled, so one still waiting for a cache lookup or an
+    /// execution slot gives up.
+    cancel_tx: broadcast::Sender<()>,
+}
+
+#[derive(Default)]
+struct CommandsState {
+    /// Set once the run is cancelled; no command starts after that.
+    cancelled: bool,
+    /// The process group of each command whose recipe is in progress. These are the groups a
+    /// cancel signals.
+    groups: HashSet<libc::pid_t>,
+    /// The process id of each started command whose exit has not been reported yet. A cancel
+    /// waits for this to empty.
+    unreported: HashSet<libc::pid_t>,
+}
+
+/// Removes a command's process group from the registry when dropped, which happens on every way
+/// out of [`Commands::run`]: a return, a panic unwinding through it, or its task being aborted.
+/// A finished command's group id may be reused, so it must never stay registered. Removing it
+/// on an abort is safe: a cancel copies the groups in [`Commands::stop_starting`] before it
+/// aborts any task, and its wait for exit reports reads `unreported`, not `groups`.
+struct Registered<'a> {
+    commands: &'a Commands,
+    pgid: libc::pid_t,
+}
+
+impl Drop for Registered<'_> {
+    fn drop(&mut self) {
+        self.commands.lock().groups.remove(&self.pgid);
+    }
+}
+
+impl Commands {
+    fn new() -> Self {
+        Commands {
+            state: Mutex::default(),
+            cancel_tx: broadcast::Sender::new(1),
+        }
+    }
+
+    /// Locks the registry, even after a recipe task panicked while holding it, so that a panic
+    /// cannot stop a cancel or the recording of an exit. Every critical section leaves the
+    /// registry consistent: a panic while spawning happens before the command starts, and
+    /// every other section is a single insert, update or removal.
+    fn lock(&self) -> MutexGuard<'_, CommandsState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs a recipe's command like [`run_recipe`], tracking its process group so that
+    /// [`cancel_level`] can stop it. Refuses to start the command once the run is cancelled.
+    async fn run(
+        self: &Arc<Self>,
+        recipe: &Recipe,
+        log_file_path: PathBuf,
+        config: &ToolConfig,
+    ) -> Result<RecipeRunResult, String> {
+        let mut running = {
+            // Held while spawning, so a command either starts before a cancel takes its
+            // snapshot of the groups or does not start at all.
+            let mut state = self.lock();
+            if state.cancelled {
+                return Err(format!(
+                    "Recipe {} was not started because the run was cancelled",
+                    recipe.full_name()
+                ));
+            }
+            let running = spawn_recipe(recipe, log_file_path, config)?;
+            state.groups.insert(running.pid);
+            state.unreported.insert(running.pid);
+            running
+        };
+        let pgid = running.pid;
+        let _registered = Registered {
+            commands: self,
+            pgid,
+        };
+
+        // The exit report is forwarded by a task of its own, which records it even when a
+        // cancel aborts this recipe's task.
+        let (exit_tx, exit) = oneshot::channel();
+        let reaped = std::mem::replace(&mut running.exit, exit);
+        let commands = Arc::clone(self);
+        tokio::spawn(async move {
+            let reported = reaped
+                .await
+                .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+            commands.lock().unreported.remove(&pgid);
+            // The recipe's task may be gone; the exit is recorded above either way.
+            let _ = exit_tx.send(reported);
+        });
+
+        wait_recipe(recipe, running, config).await
+    }
+
+    /// Refuses every later start, tells the recipe tasks the run is cancelled and returns the
+    /// process groups of the commands whose recipes are in progress.
+    fn stop_starting(&self) -> Vec<libc::pid_t> {
+        let mut state = self.lock();
+        state.cancelled = true;
+        self.cancel_tx.send(()).ok();
+        state.groups.iter().copied().collect()
+    }
+
+    /// Whether the exit of every command the run started has been reported.
+    fn all_exited(&self) -> bool {
+        self.lock().unreported.is_empty()
+    }
 }
 
 /// Handles fast-fail logic for a specific level
@@ -316,9 +514,10 @@ async fn manage_single_recipe_execution(
     cache: Arc<Cache>,
     recipe_hashes: Arc<BTreeMap<String, String>>,
     execution_permits: Arc<Semaphore>,
+    commands: Arc<Commands>,
     progress_bar: Option<ProgressBar>,
-    mut cancel_rx: broadcast::Receiver<()>, // Receiver for cancellation signals
 ) -> RunStatus {
+    let mut cancel_rx = commands.cancel_tx.subscribe(); // Receiver for cancellation signals
     let recipe_fqn = recipe_to_run.full_name();
     let mut run_status = RunStatus {
         status: Status::Idle,
@@ -384,11 +583,17 @@ async fn manage_single_recipe_execution(
             if let Some(pb) = progress_bar.as_ref() {
                 pb.set_message(format!("Baking recipe {recipe_fqn}... (running)"));
             }
-            let run_result = run_recipe(
+            let run_result = commands.run(
                 &recipe_to_run,
                 project.get_recipe_log_path(&recipe_fqn),
                 &project.config
-            ).await;
+            ).await.and_then(|result| {
+                if result.exit_code == 0 {
+                    Ok(result)
+                } else {
+                    Err(format!("Recipe {} failed with exit code {}", recipe_fqn, result.exit_code))
+                }
+            });
             // Released before the cache upload so the slot goes to the next runnable recipe.
             drop(permit);
             match run_result {
@@ -448,25 +653,63 @@ async fn manage_single_recipe_execution(
     run_status
 }
 
-/// Runs a single recipe as a system process and handles its output.
+/// Result of running a recipe's command to completion, whether it succeeded or failed.
+pub struct RecipeRunResult {
+    pub stdout: String,
+    pub stderr: String,
+    /// The command's exit code, or -1 when a signal ended it.
+    pub exit_code: i32,
+    /// User plus system CPU time of the command and of the children it waited for.
+    pub cpu_time: Duration,
+    pub started: Instant,
+    pub exited: Instant,
+}
+
+/// A recipe command that has been started.
+///
+/// The command leads its own process group, so `pid` is also the group id. The id cannot be
+/// reused while the command is unreaped or any process remains in its group. The exit is
+/// reported as soon as the command ends, independently of `output`, which may keep draining
+/// while descendants hold the command's stdout or stderr open.
+pub struct RunningCommand {
+    /// Process id of the command, which is also its process group id.
+    pub pid: libc::pid_t,
+    pub started: Instant,
+    /// Receives the command's exit from its reaper.
+    pub exit: oneshot::Receiver<std::io::Result<CommandExit>>,
+    /// Drains stdout and stderr, writes the log file and yields `(stdout, stderr)`.
+    pub output: JoinHandle<Result<(String, String), String>>,
+}
+
+/// How a recipe command ended, as reported by its reaper.
+#[derive(Debug)]
+pub struct CommandExit {
+    pub status: ExitStatus,
+    pub exited: Instant,
+    /// User plus system CPU time of the command and of the children it waited for.
+    pub cpu_time: Duration,
+}
+
+/// Starts a recipe's command in its own process group and returns without waiting for it.
+///
+/// A dedicated thread is the command's only reaper: it waits for the command with `wait4` and
+/// sends the exit status, exit time and CPU time through [`RunningCommand::exit`]. Tokio only
+/// reads the command's pipes and never waits on it, since a second reaper would lose the exit
+/// status. The command gets an empty standard input when bake's own is a terminal, so a command
+/// in a background process group never stops on a terminal read, and bake's standard input
+/// otherwise.
+///
+/// Must be called from within a Tokio runtime.
 ///
 /// # Arguments
 /// * `recipe` - The `Recipe` to run.
 /// * `log_file_path` - The `PathBuf` where the recipe's output log should be stored.
 /// * `config` - The `ToolConfig` containing settings like verbosity and environment cleaning.
-///
-/// Result of running a recipe
-pub struct RecipeRunResult {
-    pub stdout: String,
-    pub stderr: String,
-    pub exit_code: i32,
-}
-
-pub async fn run_recipe(
+pub fn spawn_recipe(
     recipe: &Recipe,
     log_file_path: PathBuf,
     config: &ToolConfig,
-) -> Result<RecipeRunResult, String> {
+) -> Result<RunningCommand, String> {
     debug!("Running recipe: {}", recipe.full_name());
     let env_values: Vec<(String, String)> = recipe
         .environment
@@ -474,22 +717,27 @@ pub async fn run_recipe(
         .map(|name| (name.clone(), std::env::var(name).unwrap_or_default()))
         .collect();
 
-    let mut cmd = tokio::process::Command::new("sh");
+    let mut cmd = std::process::Command::new("sh");
     let run_cmd = if config.clean_environment {
         cmd.env_clear().envs(env_values)
     } else {
         &mut cmd
     };
+    let stdin = if std::io::stdin().is_terminal() {
+        Stdio::null()
+    } else {
+        Stdio::inherit()
+    };
 
     debug!("Spawning command for recipe: {}", recipe.full_name());
-    let start_time = Instant::now();
+    let started = Instant::now();
     if config.verbose {
         println_recipe(
             "============== Started baking recipe ==============",
             &recipe.full_name(),
         )
     }
-    let result = run_cmd
+    let child = run_cmd
         .current_dir(recipe.config_path.parent().ok_or_else(|| {
             format!(
                 "Recipe config path '{}' has no parent directory",
@@ -498,63 +746,148 @@ pub async fn run_recipe(
         })?)
         .arg("-c")
         .arg(format!("set -e; {}", recipe.run.clone()))
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn();
-
-    debug!("Process finished for recipe: {}", recipe.full_name());
-    match result {
-        Ok(mut child) => {
-            let stdout = child.stdout.take().unwrap();
-            let stderr = child.stderr.take().unwrap();
-            let process_handle = tokio::spawn(process_output(
-                stdout,
-                stderr,
+        .process_group(0)
+        .stdin(stdin)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| {
+            format!(
+                "Failed to spawn command for recipe '{}': {}",
                 recipe.full_name(),
-                log_file_path,
-                config.verbose,
-            ));
-            let exit_status = child.wait().await.map_err(|e| {
-                format!("Failed to wait for recipe '{}': {}", recipe.full_name(), e)
-            })?;
-            let exit_code = exit_status.code().unwrap_or(-1);
-
-            let (stdout_str, stderr_str) = process_handle.await.map_err(|e| {
-                format!(
-                    "Error processing output for recipe '{}': {}",
-                    recipe.full_name(),
-                    e
-                )
-            })??;
-
-            let elapsed = start_time.elapsed();
-            if config.verbose {
-                println_recipe(
-                    &format!("============== Finished baking recipe ({elapsed:.2?}) ============="),
-                    &recipe.full_name(),
-                )
-            }
-
-            if !exit_status.success() {
-                return Err(format!(
-                    "Recipe {} failed with exit code {}",
-                    recipe.full_name(),
-                    exit_code
-                ));
-            }
-
-            Ok(RecipeRunResult {
-                stdout: stdout_str,
-                stderr: stderr_str,
-                exit_code,
-            })
-        }
-        Err(err) => Err(format!(
+                err
+            )
+        })?;
+    let pid = child.id() as libc::pid_t;
+    let (exit_tx, exit) = oneshot::channel();
+    let (stdout, stderr) = supervise(child, pid, exit_tx).map_err(|err| {
+        // No reaper owns the command, so it is killed and reaped here.
+        // SAFETY: killpg has no memory-safety preconditions.
+        unsafe { libc::killpg(pid, libc::SIGKILL) };
+        // The status of a command killed during setup is not reported.
+        let _ = reap(pid);
+        format!(
             "Failed to spawn command for recipe '{}': {}",
             recipe.full_name(),
             err
-        )),
+        )
+    })?;
+    let output = tokio::spawn(process_output(
+        stdout,
+        stderr,
+        recipe.full_name(),
+        log_file_path,
+        config.verbose,
+    ));
+
+    Ok(RunningCommand {
+        pid,
+        started,
+        exit,
+        output,
+    })
+}
+
+/// Wraps a freshly spawned command's pipes for Tokio, then hands the command to its reaper
+/// thread, which sends the command's exit through `exit_tx`.
+///
+/// On error no reaper owns the command, and the caller must kill and reap it.
+fn supervise(
+    mut child: std::process::Child,
+    pid: libc::pid_t,
+    exit_tx: oneshot::Sender<std::io::Result<CommandExit>>,
+) -> std::io::Result<(ChildStdout, ChildStderr)> {
+    let stdout = ChildStdout::from_std(child.stdout.take().unwrap())?;
+    let stderr = ChildStderr::from_std(child.stderr.take().unwrap())?;
+    // The reaper owns the child so nothing else can wait on it. Dropping a std `Child` neither
+    // waits nor kills.
+    std::thread::Builder::new()
+        .name(format!("reaper-{pid}"))
+        .spawn(move || {
+            let _child = child;
+            // The receiver may be gone if the caller stopped waiting; the command is reaped anyway.
+            let _ = exit_tx.send(reap(pid));
+        })?;
+    Ok((stdout, stderr))
+}
+
+/// Waits for `pid` with `wait4`, retrying when interrupted, and reports how it ended.
+fn reap(pid: libc::pid_t) -> std::io::Result<CommandExit> {
+    let mut status = 0;
+    // SAFETY: rusage is plain data for which all zeroes is a valid value.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: both pointers are valid for writes for the duration of the call.
+    while unsafe { libc::wait4(pid, &mut status, 0, &mut usage) } == -1 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(err);
+        }
     }
+    let exited = Instant::now();
+    let to_duration = |time: libc::timeval| {
+        Duration::from_secs(time.tv_sec as u64) + Duration::from_micros(time.tv_usec as u64)
+    };
+    Ok(CommandExit {
+        status: ExitStatus::from_raw(status),
+        exited,
+        cpu_time: to_duration(usage.ru_utime) + to_duration(usage.ru_stime),
+    })
+}
+
+/// Runs a recipe's command to completion: waits for its exit, then for its output to be drained
+/// and logged. A command that exits non-zero still yields `Ok`, carrying its exit code.
+///
+/// # Arguments
+/// * `recipe` - The `Recipe` to run.
+/// * `log_file_path` - The `PathBuf` where the recipe's output log should be stored.
+/// * `config` - The `ToolConfig` containing settings like verbosity and environment cleaning.
+pub async fn run_recipe(
+    recipe: &Recipe,
+    log_file_path: PathBuf,
+    config: &ToolConfig,
+) -> Result<RecipeRunResult, String> {
+    let running = spawn_recipe(recipe, log_file_path, config)?;
+    wait_recipe(recipe, running, config).await
+}
+
+/// Waits for a started recipe command's exit, then for its output to be drained and logged.
+async fn wait_recipe(
+    recipe: &Recipe,
+    running: RunningCommand,
+    config: &ToolConfig,
+) -> Result<RecipeRunResult, String> {
+    let exit = running
+        .exit
+        .await
+        .map_err(std::io::Error::other)
+        .and_then(|reaped| reaped)
+        .map_err(|e| format!("Failed to wait for recipe '{}': {}", recipe.full_name(), e))?;
+    debug!("Process finished for recipe: {}", recipe.full_name());
+
+    let (stdout, stderr) = running.output.await.map_err(|e| {
+        format!(
+            "Error processing output for recipe '{}': {}",
+            recipe.full_name(),
+            e
+        )
+    })??;
+
+    let elapsed = running.started.elapsed();
+    if config.verbose {
+        println_recipe(
+            &format!("============== Finished baking recipe ({elapsed:.2?}) ============="),
+            &recipe.full_name(),
+        )
+    }
+
+    Ok(RecipeRunResult {
+        stdout,
+        stderr,
+        exit_code: exit.status.code().unwrap_or(-1),
+        cpu_time: exit.cpu_time,
+        started: running.started,
+        exited: exit.exited,
+    })
 }
 
 /// Generates a terminal color based on a string hash.
@@ -683,3 +1016,257 @@ fn println_recipe(line: &str, recipe_name: &str) {
 }
 
 // Integration tests have been moved to tests/integration/baker_tests.rs
+
+// Cancellation is tested through the `bake` binary in tests/command_lifecycle_tests.rs. These
+// tests pin the guards that no binary test can observe.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    /// A recipe `app:cmd` running `run`, whose cookbook lives in `dir`.
+    fn recipe(dir: &TempDir, run: &str) -> Recipe {
+        Recipe {
+            name: "cmd".to_owned(),
+            cookbook: "app".to_owned(),
+            run: run.to_owned(),
+            project_root: dir.path().to_path_buf(),
+            config_path: dir.path().join("cookbook.yml"),
+            ..Default::default()
+        }
+    }
+
+    /// Runs `run` as a recipe through `commands`, in a task of `tasks`.
+    fn start(commands: &Arc<Commands>, tasks: &mut JoinSet<RunStatus>, dir: &TempDir, run: &str) {
+        let (commands, recipe) = (commands.clone(), recipe(dir, run));
+        let log_file_path = dir.path().join("cmd.log");
+        tasks.spawn(async move {
+            let _ = commands
+                .run(&recipe, log_file_path, &ToolConfig::default())
+                .await;
+            RunStatus::default()
+        });
+    }
+
+    /// The pid a command wrote to `file` in `dir`, waiting up to 10 s for it.
+    async fn pid_in(dir: &TempDir, file: &str) -> libc::pid_t {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let text = std::fs::read_to_string(dir.path().join(file)).unwrap_or_default();
+            if let Ok(pid) = text.trim().parse() {
+                return pid;
+            }
+            assert!(Instant::now() < deadline, "{file} not written within 10 s");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Whether no process has id `pid`, not even an unreaped zombie.
+    fn gone(pid: libc::pid_t) -> bool {
+        // SAFETY: signal 0 sends nothing; kill only checks that `pid` exists.
+        let exists = unsafe { libc::kill(pid, 0) } == 0;
+        !exists && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+
+    /// Kills process group `.0` when a test fails, so no command outlives it.
+    struct KillOnPanic(libc::pid_t);
+
+    impl Drop for KillOnPanic {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                signal_group(self.0, libc::SIGKILL);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_no_command_starts_once_the_run_is_cancelled() {
+        let dir = TempDir::new().unwrap();
+        let commands = Arc::new(Commands::new());
+        commands.stop_starting();
+
+        let result = commands
+            .run(
+                &recipe(&dir, "touch started"),
+                dir.path().join("cmd.log"),
+                &ToolConfig::default(),
+            )
+            .await;
+
+        assert!(result.is_err(), "the command ran after the cancel");
+        assert!(!dir.path().join("started").exists());
+    }
+
+    #[tokio::test]
+    async fn test_cancel_returns_only_once_the_killed_command_is_reaped() {
+        let dir = TempDir::new().unwrap();
+        let commands = Arc::new(Commands::new());
+        let mut tasks = JoinSet::new();
+        // Ignores SIGTERM, so it is killed when the grace period ends. The pid is written
+        // once the trap is set, so the cancel cannot come first.
+        start(
+            &commands,
+            &mut tasks,
+            &dir,
+            "trap '' TERM; echo $$ > leader.pid; sleep 60",
+        );
+        let leader = pid_in(&dir, "leader.pid").await;
+        let _cleanup = KillOnPanic(leader);
+
+        cancel_level(&commands, &mut tasks).await;
+
+        // An unreaped zombie still answers to its pid.
+        assert!(
+            gone(leader),
+            "cancel returned before the command was reaped"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cancel_returns_only_once_a_child_outliving_its_command_is_gone() {
+        let dir = TempDir::new().unwrap();
+        let commands = Arc::new(Commands::new());
+        let mut tasks = JoinSet::new();
+        // The command exits on SIGTERM; its child, in the same group, ignores it and is
+        // killed when the grace period ends.
+        start(
+            &commands,
+            &mut tasks,
+            &dir,
+            "(trap '' TERM; exec sh -c 'echo $$ > child.pid; exec sleep 60') &\n\
+             echo $$ > leader.pid\nwait",
+        );
+        let leader = pid_in(&dir, "leader.pid").await;
+        let child = pid_in(&dir, "child.pid").await;
+        let _cleanup = KillOnPanic(leader);
+
+        cancel_level(&commands, &mut tasks).await;
+
+        assert!(gone(child), "cancel returned before the child was gone");
+    }
+
+    #[tokio::test]
+    async fn test_cancel_stops_commands_after_a_task_panicked_holding_the_registry() {
+        let dir = TempDir::new().unwrap();
+        let commands = Arc::new(Commands::new());
+        let mut tasks = JoinSet::new();
+        start(
+            &commands,
+            &mut tasks,
+            &dir,
+            "echo $$ > leader.pid; exec sleep 60",
+        );
+        let leader = pid_in(&dir, "leader.pid").await;
+        let _cleanup = KillOnPanic(leader);
+        let poisoner = commands.clone();
+        let panicked = std::thread::spawn(move || {
+            let _state = poisoner.state.lock();
+            panic!("a recipe task panicked holding the registry");
+        })
+        .join();
+        assert!(panicked.is_err() && commands.state.is_poisoned());
+
+        cancel_level(&commands, &mut tasks).await;
+
+        assert!(gone(leader), "the command outlived the cancel");
+    }
+
+    #[tokio::test]
+    async fn test_cancel_gives_up_on_a_group_it_cannot_empty_after_two_grace_periods() {
+        // A child this test never reaps stays a zombie in its own group, which no signal
+        // empties: the case of a zombie whose parent left the group.
+        let mut zombie = std::process::Command::new("true")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = zombie.id() as libc::pid_t;
+        let commands = Arc::new(Commands::new());
+        commands.lock().groups.insert(pgid);
+
+        let started = Instant::now();
+        let cancelled = tokio::time::timeout(
+            Duration::from_secs(15),
+            cancel_level(&commands, &mut JoinSet::new()),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        zombie.wait().unwrap();
+
+        assert_eq!(
+            cancelled.expect("cancel kept waiting for the group"),
+            [pgid],
+            "the group cancel could not stop"
+        );
+        assert!(
+            elapsed >= Duration::from_secs(9),
+            "cancel gave up after {elapsed:?}, before both grace periods ended"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cancel_waits_for_every_exit_report() {
+        let commands = Arc::new(Commands::new());
+        // A command whose process is gone but whose exit has not been reported yet. The id
+        // is never signalled: it is not in `groups`.
+        let pid = libc::pid_t::MAX;
+        commands.lock().unreported.insert(pid);
+        let mut tasks = JoinSet::new();
+        let cancel = cancel_level(&commands, &mut tasks);
+        tokio::pin!(cancel);
+
+        let early = tokio::time::timeout(Duration::from_millis(200), &mut cancel).await;
+        commands.lock().unreported.remove(&pid);
+        let late = tokio::time::timeout(Duration::from_secs(1), &mut cancel).await;
+
+        assert!(
+            early.is_err(),
+            "cancel returned before the exit was reported"
+        );
+        assert!(
+            late.is_ok(),
+            "cancel kept waiting after the exit was reported"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_an_aborted_recipe_task_unregisters_its_group_but_not_its_unreported_exit() {
+        let dir = TempDir::new().unwrap();
+        let commands = Arc::new(Commands::new());
+        let mut tasks = JoinSet::new();
+        start(
+            &commands,
+            &mut tasks,
+            &dir,
+            "echo $$ > leader.pid; exec sleep 60",
+        );
+        let leader = pid_in(&dir, "leader.pid").await;
+        let _cleanup = KillOnPanic(leader);
+
+        // Dropping the task's future is what an abort and a panic unwinding through
+        // `Commands::run` have in common.
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+        let (registered, unreported) = {
+            let state = commands.lock();
+            (
+                state.groups.contains(&leader),
+                state.unreported.contains(&leader),
+            )
+        };
+        signal_group(leader, libc::SIGKILL);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !commands.all_exited() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        assert!(
+            !registered,
+            "the group stayed registered after its task ended"
+        );
+        assert!(
+            unreported,
+            "the exit was taken as reported while the command ran"
+        );
+        assert!(commands.all_exited(), "the exit was never reported");
+    }
+}
