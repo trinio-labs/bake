@@ -37,7 +37,7 @@ Bake is a parallel task runner with smart caching, built in Rust. The architectu
 
 3. **baker.rs** - Main execution engine
 
-   - Manages parallel recipe execution using tokio and semaphores
+   - Manages parallel recipe execution using tokio, with the machine coordinator and admission deciding when recipes start
    - Handles dependency resolution and execution order
    - Implements fast-fail and cancellation logic
    - Manages progress reporting and output handling
@@ -63,6 +63,13 @@ Bake is a parallel task runner with smart caching, built in Rust. The architectu
    - Handlebars-based template engine
    - Hierarchical variable scoping (project → cookbook → recipe → CLI)
    - Built-in constants ({{project.root}}, {{cookbook.root}}, etc.)
+
+5. **machine/** - Machine-wide CPU limit (macOS and Linux)
+
+   - `admission.rs` - The admission function: whether a waiting recipe fits the free machine slots
+   - `ledger.rs` - Shared SQLite ledger (`~/.bake/machine.db`) with a lock file per process
+   - `process.rs` - Coordinator that queues and starts recipes, on a dedicated thread
+   - `idle.rs` - Idle core measurement for idle admission
 
 5. **project/recipe_template.rs** - Recipe template system
 

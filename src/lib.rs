@@ -126,7 +126,7 @@ pub struct Args {
     #[arg(short, long)]
     pub fail_fast: bool,
 
-    /// Maximum number of recipes to execute concurrently  
+    /// Maximum cores granted to running recipe commands at once
     #[arg(short, long)]
     pub jobs: Option<usize>,
 

@@ -508,6 +508,8 @@ Bake respects these environment variables:
 - **`BAKE_LOG_LEVEL`** - Set log level (error, warn, info, debug)
 - **`BAKE_MAX_PARALLEL`** - Default parallel execution limit
 - **`BAKE_NO_UPDATE_CHECK`** - Disable automatic update checks
+- **`BAKE_NO_MACHINE_LIMIT`** - Any non-empty value exempts this process from the machine-wide CPU limit
+- **`BAKE_CPUS`** - Set by bake on each recipe command to its CPU grant. A bake started with it set keeps its own grants within that value
 
 ```bash
 # Use environment variables

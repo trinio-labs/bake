@@ -66,7 +66,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 **Purpose**: Core recipe execution with parallelism and dependency resolution.
 
 **Key Features**:
-- Parallel recipe execution using Tokio and semaphores
+- Parallel recipe execution using Tokio, with a coordinator that decides when each recipe starts
 - Dependency resolution with topological sorting
 - Fast-fail and cancellation logic
 - Progress reporting and output handling
@@ -77,15 +77,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 pub struct Baker {
     project: Project,
     cache: Box<dyn Cache>,
-    semaphore: Arc<Semaphore>,
     config: ExecutionConfig,
 }
 ```
 
 **Concurrency Model**:
-- Uses `tokio::sync::Semaphore` to limit concurrent executions
+- Hands each recipe to the machine coordinator (`machine/`), which admits it once its CPU request fits the free machine slots
 - Spawns async tasks for independent recipe execution
 - Implements graceful shutdown with cancellation tokens
+
+### Machine Limit (`machine/`)
+
+Shares a machine limit across the bake processes of one user (macOS and Linux). `admission.rs` holds the admission function, `ledger.rs` the shared SQLite ledger (`~/.bake/machine.db`) with a lock file per process, `process.rs` the coordinator that queues and starts recipes on a dedicated thread, and `idle.rs` the idle core measurement behind idle admission.
 
 ### 4. Project System (`project/`)
 

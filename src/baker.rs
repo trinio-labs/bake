@@ -96,12 +96,13 @@ pub async fn bake(
             recipe_hashes.insert(recipe_fqn, hash);
         }
     }
-    // A process that takes machine slots is never granted more cores at once than the machine
-    // limit, so no request is sized above it.
-    let most_cores = shared_ledger
-        .as_ref()
-        .map_or(capacity, |shared| capacity.min(shared.machine_limit));
-    let requests = size_requests(&execution_plan, most_cores, project.config.verbose)?;
+    let machine_limit = shared_ledger.as_ref().map(|shared| shared.machine_limit);
+    let requests = size_requests(
+        &execution_plan,
+        capacity,
+        machine_limit,
+        project.config.verbose,
+    )?;
 
     let multi_progress = MultiProgress::new();
     let mut execution_results: BTreeMap<String, RunStatus> = BTreeMap::new();
@@ -478,15 +479,23 @@ fn leave(coordinator: &mut Coordinator) -> Vec<Start> {
 }
 
 /// Sizes every recipe's CPU request to `capacity`, the most cores one recipe of the process
-/// may be granted: a missing ceiling becomes `capacity`, and a floor or ceiling above it is
-/// lowered to it. In verbose mode, prints each recipe whose floor was lowered, with its
-/// declared floor and the floor used.
+/// may be granted, and to `machine_limit` when the process takes machine slots.
+///
+/// A missing ceiling becomes `capacity`, and a ceiling above it is lowered to it. A floor
+/// above `capacity` or `machine_limit` is lowered to the lower of them. The ceiling keeps what
+/// the capacity allows above the machine limit, which only idle admission can grant. A request
+/// is fixed when its floor equals its ceiling lowered to the machine limit too, since nothing
+/// else is left for sibling recipes to share. In verbose mode, prints each recipe whose floor
+/// was lowered, with its declared floor and the floor used.
 fn size_requests(
     execution_plan: &[Vec<Recipe>],
     capacity: u32,
+    machine_limit: Option<u32>,
     verbose: bool,
 ) -> anyhow::Result<BTreeMap<String, Request>> {
     let cap = capacity as usize;
+    // The most cores one recipe is granted within the machine limit.
+    let most = machine_limit.map_or(cap, |limit| cap.min(limit as usize));
     // Sized values are at most the capacity, so they fit.
     let cores = |n: usize| u32::try_from(n).expect("sized to at most the capacity");
     let mut requests = BTreeMap::new();
@@ -495,19 +504,22 @@ fn size_requests(
         let declared = CpuRequest::parse(recipe.cpus.as_ref())
             .map_err(|err| anyhow!("Recipe '{recipe_fqn}' has an invalid cpus value: {err}"))?;
         let sized = declared.with_ceiling(cap).clamped(cap);
-        if verbose && sized.floor < declared.floor {
+        let floor = sized.floor.min(most);
+        let ceiling = sized.ceiling.unwrap_or(cap);
+        if verbose && floor < declared.floor {
             println_recipe(
                 &format!(
                     "CPU floor {} lowered to {} to fit the cores this process may grant",
-                    declared.floor, sized.floor
+                    declared.floor, floor
                 ),
                 &recipe_fqn,
             );
         }
         let request = Request {
             recipe: recipe_fqn.clone(),
-            floor: cores(sized.floor),
-            ceiling: cores(sized.ceiling.unwrap_or(cap)),
+            floor: cores(floor),
+            ceiling: cores(ceiling),
+            fixed: floor == ceiling.min(most),
         };
         requests.insert(recipe_fqn, request);
     }
@@ -1502,6 +1514,7 @@ fn println_recipe(line: &str, recipe_name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::machine::{idle::Measurement, ledger::Handle};
     use tempfile::TempDir;
 
     /// A recipe `app:cmd` running `run`, whose cookbook lives in `dir`.
@@ -1514,6 +1527,65 @@ mod tests {
             config_path: dir.path().join("cookbook.yml"),
             ..Default::default()
         }
+    }
+
+    /// The request `size_requests` makes of a recipe declaring `cpus`, for a process of
+    /// `capacity` under `machine_limit`.
+    fn sized(cpus: &str, capacity: u32, machine_limit: Option<u32>) -> Request {
+        let dir = TempDir::new().unwrap();
+        let recipe = Recipe {
+            cpus: Some(serde_yaml::from_str(cpus).unwrap()),
+            ..recipe(&dir, "true")
+        };
+        size_requests(&[vec![recipe]], capacity, machine_limit, false).unwrap()["app:cmd"].clone()
+    }
+
+    // As (floor, ceiling, fixed), for a process of capacity 8.
+    #[test_case::test_case("{min: 2, max: 4}", Some(2), (2, 4, true) ; "a range keeps the ceiling the capacity allows above the limit")]
+    #[test_case::test_case("6", Some(4), (4, 6, true) ; "a floor above the limit is lowered to it and stays fixed")]
+    #[test_case::test_case("{min: 6}", Some(4), (4, 8, true) ; "a range whose floor reaches the limit is fixed")]
+    #[test_case::test_case("{min: 2, max: 12}", Some(4), (2, 8, false) ; "a ceiling above the capacity is lowered to it")]
+    #[test_case::test_case("{min: 9}", None, (8, 8, true) ; "a floor above the capacity is lowered to it")]
+    #[test_case::test_case("{min: 1, max: 9}", None, (1, 8, false) ; "without a limit the capacity alone bounds a range")]
+    #[test_case::test_case("null", Some(4), (1, 1, true) ; "no request is one core")]
+    fn test_size_requests_lowers_floors_to_the_limit_and_ceilings_to_the_capacity(
+        cpus: &str,
+        machine_limit: Option<u32>,
+        (floor, ceiling, fixed): (u32, u32, bool),
+    ) {
+        let request = sized(cpus, 8, machine_limit);
+
+        assert_eq!(
+            (request.floor, request.ceiling, request.fixed),
+            (floor, ceiling, fixed)
+        );
+    }
+
+    #[test]
+    fn test_a_request_sized_under_a_lower_limit_takes_idle_cores_up_to_its_ceiling() {
+        // Limit 2 and factor 2.0, with one core granted elsewhere: a request of 2 to 4 in a
+        // process of capacity 4 measured with 3 idle cores takes all 3 by idle admission.
+        let request = sized("{min: 2, max: 4}", 4, Some(2));
+        let dir = TempDir::new().unwrap();
+        let mut other = Handle::open(dir.path(), 2, 2.0, 9).unwrap();
+        other.transact(|tx| tx.add_grant("build", 1)).unwrap();
+        let mut own = Handle::open(dir.path(), 2, 2.0, 4).unwrap();
+
+        let admitted = own
+            .transact(|tx| {
+                tx.add_waiter(&request.recipe, request.floor, request.ceiling)?;
+                tx.admit(Some(Measurement {
+                    idle_cores: 3,
+                    window_began_ms: 1,
+                }))
+            })
+            .unwrap();
+
+        let granted: Vec<(u32, bool)> = admitted
+            .iter()
+            .map(|admission| (admission.cores, admission.by_idle))
+            .collect();
+        assert_eq!(granted, [(3, true)]);
     }
 
     #[test]

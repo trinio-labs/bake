@@ -36,6 +36,13 @@ const PIDS: &str = "pids";
 /// The longest a waiter may take to start once slots are free for it.
 const START_LATENCY: Duration = Duration::from_secs(1);
 
+/// The environment variable that sets the idle window, in milliseconds.
+const IDLE_WINDOW_ENV: &str = "BAKE_IDLE_WINDOW_MS";
+
+/// An idle window of an hour, so no recipe starts by idle admission in a test that does not
+/// set a shorter one.
+const NO_IDLE_WINDOW: &str = "3600000";
+
 /// A home directory whose user settings file holds `config`.
 fn home(config: &str) -> TempDir {
     let home = TempDir::new().unwrap();
@@ -48,12 +55,13 @@ fn write_settings(home: &TempDir, config: &str) {
     std::fs::write(home.path().join(".bake/config.yaml"), config).unwrap();
 }
 
-/// The `bake` binary baking every recipe of `project`, taking machine slots, with `home` as
-/// its home directory.
+/// The `bake` binary baking every recipe of `project`, taking machine slots but never starting
+/// one by idle admission, with `home` as its home directory.
 fn bake_in(home: &TempDir, project: &TempDir) -> Command {
     let mut bake = bake_recipe(project.path(), "app:", Stdio::null());
     bake.env("HOME", home.path())
-        .env_remove("BAKE_NO_MACHINE_LIMIT");
+        .env_remove("BAKE_NO_MACHINE_LIMIT")
+        .env(IDLE_WINDOW_ENV, NO_IDLE_WINDOW);
     bake
 }
 
@@ -610,7 +618,8 @@ fn test_a_command_that_fails_to_start_leaves_no_grant_behind() {
     .unwrap();
     let mut bake = bake_recipe(root, ":run", Stdio::null());
     bake.env("HOME", home.path())
-        .env_remove("BAKE_NO_MACHINE_LIMIT");
+        .env_remove("BAKE_NO_MACHINE_LIMIT")
+        .env(IDLE_WINDOW_ENV, NO_IDLE_WINDOW);
 
     let output = output_within(bake.spawn().unwrap(), Duration::from_secs(20));
 
@@ -1004,6 +1013,7 @@ fn bake_on_a_terminal(home: &TempDir, project: &TempDir, verbose: bool) -> Optio
     script
         .env("HOME", home.path())
         .env_remove("BAKE_NO_MACHINE_LIMIT")
+        .env(IDLE_WINDOW_ENV, NO_IDLE_WINDOW)
         .env_remove("BAKE_CPUS")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1071,4 +1081,63 @@ fn test_a_fast_failed_run_that_waited_reports_its_waited_time() {
     assert!(!output.status.success(), "{}", printed(&output));
     assert!(waited(&output).is_some(), "{}", printed(&output));
     assert_success(&output_within(holder_bake, Duration::from_secs(10)));
+}
+
+/// The bake of `project` that [`bake_in`] runs, with an idle window of 200 ms.
+fn start_measuring_in(home: &TempDir, project: &TempDir) -> Child {
+    let mut bake = bake_in(home, project);
+    bake.env(IDLE_WINDOW_ENV, "200");
+    bake.spawn().unwrap()
+}
+
+/// The 1-minute load average, or `None` when the system does not report it.
+fn load_average() -> Option<f64> {
+    let mut load = [0.0];
+    // SAFETY: `load` has room for the one sample asked for.
+    (unsafe { libc::getloadavg(load.as_mut_ptr(), 1) } == 1).then_some(load[0])
+}
+
+#[test]
+fn test_a_waiter_starts_beyond_the_limit_on_an_idle_machine() {
+    if load_average().is_none_or(|load| load > f64::from(cores() - 1)) {
+        eprintln!("skipped: the machine is not idle enough to test idle admission");
+        return;
+    }
+    // A factor of 2 lets one recipe start beyond the limit of 1 while the other holds it.
+    let home = home("machineLimit: 1\novercommitFactor: 2");
+    let log = home.path().join("events.log");
+    let project = holding_project(&log, "h", 2);
+    let timeline = Timeline::watch(&log);
+    let bake = start_measuring_in(&home, &project);
+    let _leftovers = Leftovers::new(&bake, project.path(), &[PIDS]);
+
+    timeline.wait_for("start h0", Duration::from_secs(20));
+    timeline.wait_for("start h1", Duration::from_secs(20));
+
+    let events = events(&log);
+    assert_eq!(cpus_of(&events, "h0"), 1, "{events:?}");
+    assert_eq!(cpus_of(&events, "h1"), 1, "{events:?}");
+    let idle_admitted: i64 = ledger(&home)
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'idle_admitted_ms'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(idle_admitted > 0);
+    cancel(bake);
+}
+
+#[test]
+fn test_a_factor_of_one_never_starts_a_waiter_beyond_the_limit() {
+    let home = home("machineLimit: 1\novercommitFactor: 1.0");
+    let log = home.path().join("events.log");
+    let project = logged_project(&log, "r", 2, 2.0, 2);
+    let bake = start_measuring_in(&home, &project);
+    let _leftovers = Leftovers::new(&bake, project.path(), &[PIDS]);
+
+    assert_success(&output_within(bake, Duration::from_secs(30)));
+
+    let events = events(&log);
+    assert_eq!(peak(&events), (1, 1), "{events:?}");
 }

@@ -56,7 +56,7 @@ recipes:
 ### Execution Flow
 
 1. Build dependency graph from recipes
-2. Create semaphore for parallelism control
+2. Queue recipes with the machine coordinator, which admits them by CPU request
 3. Execute recipes in topological order
 4. Handle cancellation and cleanup
 

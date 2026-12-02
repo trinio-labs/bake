@@ -214,11 +214,12 @@ overrides:
 #### Tool Configuration
 
 **`config.max_parallel`** (optional, integer, default: CPU cores - 1)
-- Maximum number of recipes to execute simultaneously
-- Range: 1 to system CPU cores
+- Maximum cores granted to running recipe commands at once (`-j`/`--jobs` overrides it)
+- A recipe without `cpus` takes one core, so this is the number of commands for such recipes
+- At least 1; also the process capacity that bounds a recipe's `cpus`
 
 **`config.fast_fail`** (optional, boolean, default: true)
-- Stop execution on first recipe failure
+- Stop execution on first recipe failure, together with every running command and the processes in its process group (SIGTERM, then SIGKILL after 5 seconds)
 - When false, continues running independent recipes
 
 **`config.verbose`** (optional, boolean, default: false)
@@ -515,6 +516,7 @@ environment:
 **`cpus`** (optional, integer or object, default: 1)
 - CPU request for the recipe; checked only for recipes in the run's execution plan
 - An integer `n` sets the floor and ceiling to `n`; `{min, max}` sets them separately
+- The command receives its CPU grant in `BAKE_CPUS`; a nested bake inherits it and stays within it
 - `min` alone takes the run's CPU limit as ceiling; `max` alone has a floor of 1
 - Values must be whole numbers of at least 1, with `min` no greater than `max`
 - `BAKE_CPUS` never enters the cache key, even when listed in `environment`
@@ -523,6 +525,21 @@ environment:
 cpus: 4
 cpus: {min: 2, max: 8}
 ```
+
+#### Machine limit (`~/.bake/config.yaml`)
+
+User-level file shared by every bake process of one user. Unknown keys and bad values are refused with the file and line.
+
+**`machineLimit`** (optional, integer of at least 1 or `off`, default: CPU cores - 1, at least 1)
+- Most cores granted at once to recipe commands across all bake processes of the user
+- `off` removes the limit
+
+**`overcommitFactor`** (optional, number, default: 1.5)
+- Finite and at least 1.0
+- With idle admission, a waiting recipe may start beyond the machine limit, up to this multiple of it, when the machine was idle over the last 10-second idle window
+- `1.0` turns idle admission off
+
+Setting `BAKE_NO_MACHINE_LIMIT` to a non-empty value exempts a process from the machine limit. See [CPU requests and the machine limit](../guides/configuration.md#cpu-requests-and-the-machine-limit).
 
 **`variables`** (optional, object)
 - Recipe-specific variable definitions

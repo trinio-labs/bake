@@ -354,6 +354,7 @@ bake --show-plan
 ```
 
 **Solutions**:
+- If the output says `(waiting for machine slots)`, other bake processes hold the machine limit; raise `machineLimit` in `~/.bake/config.yaml` or set `BAKE_NO_MACHINE_LIMIT=1`
 - Increase `max_parallel` setting
 - Reduce unnecessary dependencies  
 - Optimize input patterns for better caching

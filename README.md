@@ -7,6 +7,7 @@ Bake is a fast, reliable task runner built in Rust for managing dependent build,
 ## Key Features
 
 - **🔄 Parallel Execution** - Run multiple tasks simultaneously with dependency resolution
+- **🧮 CPU-aware** - Recipes declare `cpus`, and every bake process on the machine shares one machine-wide CPU limit (macOS and Linux)
 - **💾 Smart Caching** - Local and remote caching (S3, GCS) with content-based invalidation  
 - **📝 Template System** - Reusable recipe templates with typed parameters
 - **🌳 Visual Planning** - Clean tree-style execution plan visualization
@@ -113,6 +114,17 @@ recipes:
     dependencies: [build, test]
     run: ./deploy.sh
 ```
+
+### CPU Requests
+
+```yaml
+recipes:
+  test:
+    cpus: {min: 2, max: 8}   # starts with 2 to 8 cores, passed to the command as BAKE_CPUS
+    run: cargo test --jobs $BAKE_CPUS
+```
+
+`maxParallel` (or `-j`) bounds the cores granted at once. Bake processes of one user also share a machine limit (default: cores - 1, at least 1), configurable with `machineLimit` and `overcommitFactor` in `~/.bake/config.yaml`; `BAKE_NO_MACHINE_LIMIT=1` opts a process out. Ctrl-C, SIGTERM and fast-fail stop running commands, and commands read an empty standard input when bake runs at a terminal. See the [configuration guide](docs/guides/configuration.md#cpu-requests-and-the-machine-limit).
 
 ## Shell Completions
 

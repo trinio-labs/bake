@@ -607,7 +607,7 @@ config:
     parallel_operations: 4     # Parallel cache transfers
 ```
 
-Cache lookups and uploads never count against `maxParallel`: a recipe takes an execution slot
+Cache lookups and uploads never count against `maxParallel`: a recipe takes its cores
 only while its own command runs, so a slow remote restore does not hold back recipes that are
 ready to run.
 

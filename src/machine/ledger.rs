@@ -1,5 +1,6 @@
-//! The machine ledger: the processes, CPU grants and waiters that admission reads, and the one
-//! transaction through which a bake process changes them.
+//! The machine ledger: the processes, CPU grants and waiters that admission reads, with the
+//! time of the latest idle admission, and the one transaction through which a bake process
+//! changes them.
 //!
 //! [`Handle::open`] joins the ledger shared by the bake processes of one OS user, a SQLite
 //! database in a directory they all use. Each process holds an exclusive `flock` on a lock
@@ -18,7 +19,7 @@
 // |-----------------------------------|-----------------|-----------------|-------------------|-------------|---------------|----------------|------|
 // | lock held, row absent             | - (1)           | not probed (2)  | row inserted, then as registered | not probed (2) | `open` returns Busy (3) | `open` returns Failed (3) | - (1) |
 // | registered                        | committed (4)   | lock busy: rows kept | the next sweep deletes its rows and retires its id: rows swept | rows kept | Busy, rolled back (5) | Failed, rolled back (5) | left (6) |
-// | registered with waiters           | committed (4); its waiters hold back younger ones in every process | lock busy: rows kept | waiters deleted with its rows: rows swept | rows kept | Busy, rolled back (5) | Failed, rolled back (5) | left (6) |
+// | registered with waiters           | committed (4); its waiters hold back younger ones in every process; its oldest waiter may start by idle admission (9) | lock busy: rows kept | waiters deleted with its rows: rows swept | rows kept | Busy, rolled back (5) | Failed, rolled back (5) | left (6) |
 // | registered with grants            | committed (4); its grants count in every process's admission | lock busy: rows kept | grants deleted with its rows: rows swept | rows kept | Busy, rolled back (5) | Failed, rolled back (5) | left (6) |
 // | lock released with rows present   | - (7)           | lock taken: rows deleted and id retired, lock file unlinked after commit: rows swept | rows deleted and id retired, unlink finds nothing: rows swept | rows kept until a probe takes the lock or finds the file missing | - (7) | - (7) | - (7) |
 // | rows swept                        | Failed: its row is gone, nothing written (8) | no row, nothing probed | nothing | nothing probed | Busy (8) | Failed (8) | nothing deleted, lock file unlinked if present, lock released |
@@ -47,6 +48,11 @@
 //     Its id is retired in the transaction that deletes its rows, so no later process registers
 //     it: the own-row check never finds another process's row, and an unlink of its lock file
 //     after that commit can only remove the file of a registration that is refused.
+// (9) Only when it is the oldest waiter left once those passed over for capacity are set
+//     aside, its floor does not fit the free slots, and the process passes admission an idle
+//     measurement of its own whose window began after the time in `meta`. The idle admission
+//     writes the current time to `meta` in the same transaction as the caller's grant, so a
+//     rolled back transaction keeps the earlier time, and the `meta` row is never deleted.
 
 use std::ffi::OsString;
 use std::fs::{self, File, TryLockError};
@@ -54,13 +60,14 @@ use std::io::{self, ErrorKind};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, anyhow};
 use log::debug;
-use rusqlite::{Connection, ErrorCode, TransactionBehavior, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
 
-use super::admission::{Admission, Grant, Ledger, Process, Waiter, admit};
+use super::admission::{Admission, Grant, Ledger, Process, Waiter, admit, idle_bound};
+use super::idle::Measurement;
 
 /// How long a ledger call waits for another process's transaction before it returns
 /// [`LedgerError::Busy`].
@@ -96,7 +103,15 @@ const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS retired (
         id INTEGER PRIMARY KEY
     );
+    CREATE TABLE IF NOT EXISTS meta (
+        key TEXT PRIMARY KEY,
+        value INTEGER NOT NULL
+    );
 ";
+
+/// The `meta` key of the wall-clock time, in milliseconds since the Unix epoch, of the latest
+/// idle admission by any process.
+pub(super) const IDLE_ADMITTED_MS: &str = "idle_admitted_ms";
 
 /// Why a ledger call did not complete.
 #[derive(Debug)]
@@ -163,6 +178,7 @@ impl Handle {
         ledger.add_process(Process {
             id: IN_MEMORY_ID,
             machine_limit: None,
+            idle_bound: 0,
             capacity_left,
         });
         Handle {
@@ -384,6 +400,7 @@ impl Transaction<'_> {
             Store::InMemory { ledger, .. } => ledger.add_process(Process {
                 id: self.id,
                 machine_limit: None,
+                idle_bound: 0,
                 capacity_left,
             }),
             Store::Shared(conn) => {
@@ -447,16 +464,63 @@ impl Transaction<'_> {
     /// Runs admission over the whole ledger and returns the CPU grants this process's waiters
     /// can receive now. Admissions of other processes' waiters only hold their slots during
     /// the calculation; each of those processes reaches them in its own transaction.
-    pub fn admit(&mut self) -> Result<Vec<Admission>, LedgerError> {
-        let admissions = match &mut self.store {
-            Store::InMemory { ledger, .. } => admit(ledger),
-            Store::Shared(conn) => admit(&load(conn)?),
-        };
-        Ok(admissions
-            .into_iter()
-            .filter(|admission| admission.process == self.id)
-            .collect())
+    ///
+    /// `measurement` is this process's latest idle measurement. It is ignored unless its window
+    /// began after the latest idle admission by any process. An idle admission of this
+    /// process's waiter records the current time as that of the latest idle admission, in
+    /// this transaction, so it holds only if the transaction commits.
+    pub fn admit(
+        &mut self,
+        measurement: Option<Measurement>,
+    ) -> Result<Vec<Admission>, LedgerError> {
+        let idle_admitted_ms = self.idle_admitted_ms()?;
+        let idle = measurement
+            .filter(|measurement| measurement.window_began_ms > idle_admitted_ms)
+            .map(|measurement| (self.id, measurement.idle_cores));
+        let admissions: Vec<Admission> = match &mut self.store {
+            Store::InMemory { ledger, .. } => admit(ledger, idle),
+            Store::Shared(conn) => admit(&load(conn)?, idle),
+        }
+        .into_iter()
+        .filter(|admission| admission.process == self.id)
+        .collect();
+        if let Store::Shared(conn) = &self.store
+            && admissions.iter().any(|admission| admission.by_idle)
+        {
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                params![IDLE_ADMITTED_MS, wall_clock_ms() as i64],
+            )?;
+        }
+        Ok(admissions)
     }
+
+    /// The wall-clock time, in milliseconds since the Unix epoch, of the latest idle admission
+    /// by any process; 0 when there has been none.
+    pub fn idle_admitted_ms(&self) -> Result<u64, LedgerError> {
+        let Store::Shared(conn) = &self.store else {
+            return Ok(0);
+        };
+        let value: Option<i64> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                [IDLE_ADMITTED_MS],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(value.map_or(0, |value| value as u64))
+    }
+}
+
+/// The wall-clock time in milliseconds since the Unix epoch, which every process of the machine
+/// reads alike.
+pub(super) fn wall_clock_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 /// Opens the database in WAL mode and creates its tables.
@@ -621,12 +685,15 @@ fn remove_lock_file(lock_path: &Path) {
 /// Reads every process, grant and waiter into an in-memory ledger for [`admit`].
 fn load(conn: &Connection) -> rusqlite::Result<Ledger> {
     let mut ledger = Ledger::default();
-    let mut processes = conn.prepare("SELECT id, machine_limit, capacity_left FROM processes")?;
+    let mut processes =
+        conn.prepare("SELECT id, machine_limit, overcommit_factor, capacity_left FROM processes")?;
     for process in processes.query_map([], |row| {
+        let machine_limit = row.get(1)?;
         Ok(Process {
             id: row.get::<_, i64>(0)? as u64,
-            machine_limit: Some(row.get(1)?),
-            capacity_left: row.get(2)?,
+            machine_limit: Some(machine_limit),
+            idle_bound: idle_bound(machine_limit, row.get(2)?),
+            capacity_left: row.get(3)?,
         })
     })? {
         ledger.add_process(process?);
@@ -741,7 +808,7 @@ mod tests {
     /// Runs admission without acting on it, as (sequence, cores).
     fn admitted(handle: &mut Handle) -> Vec<(u64, u32)> {
         handle
-            .transact(|tx| tx.admit())
+            .transact(|tx| tx.admit(None))
             .unwrap()
             .into_iter()
             .map(|admission| (admission.sequence, admission.cores))
@@ -784,7 +851,7 @@ mod tests {
 
         let first = handle
             .transact(|tx| {
-                let admissions = tx.admit()?;
+                let admissions = tx.admit(None)?;
                 for (admission, recipe) in admissions.iter().zip(["a", "b"]) {
                     tx.remove_waiter(admission.sequence)?;
                     tx.add_grant(recipe, admission.cores)?;
@@ -805,7 +872,7 @@ mod tests {
             .transact(|tx| {
                 tx.remove_grant("a")?;
                 tx.set_capacity_left(1)?;
-                tx.admit()
+                tx.admit(None)
             })
             .unwrap();
         assert_eq!(
@@ -830,7 +897,7 @@ mod tests {
         let freed = first
             .transact(|tx| {
                 tx.remove_grant("build")?;
-                tx.admit()
+                tx.admit(None)
             })
             .unwrap();
 
@@ -1043,7 +1110,7 @@ mod tests {
         );
         lower
             .transact(|tx| {
-                let admissions = tx.admit()?;
+                let admissions = tx.admit(None)?;
                 assert_eq!(admissions.len(), 1);
                 tx.remove_waiter(older)?;
                 tx.add_grant("lint", 1)
@@ -1138,7 +1205,7 @@ mod tests {
 
         for handle in &mut handles {
             let own = id(handle);
-            let admissions = handle.transact(|tx| tx.admit()).unwrap();
+            let admissions = handle.transact(|tx| tx.admit(None)).unwrap();
             assert_eq!(admissions.len(), 2);
             assert!(
                 admissions.iter().all(|admission| admission.process == own),
@@ -1156,7 +1223,7 @@ mod tests {
 
         let running = std::thread::spawn(move || {
             first.transact(|tx| {
-                tx.admit()?;
+                tx.admit(None)?;
                 inside_tx.send(()).unwrap();
                 std::thread::sleep(Duration::from_millis(50));
                 tx.add_waiter("first", 1, 1)
@@ -1205,7 +1272,7 @@ mod tests {
                                 tx.remove_grant(recipe)?;
                             }
                             let mut started = Vec::new();
-                            for admission in tx.admit()? {
+                            for admission in tx.admit(None)? {
                                 assert_eq!(admission.process, own);
                                 let recipe = waiting[&admission.sequence].clone();
                                 tx.remove_waiter(admission.sequence)?;
@@ -1336,7 +1403,7 @@ mod tests {
         let waiting = queue(&mut handle, "test", 1, 2);
 
         let failed = handle.transact(|tx| -> Result<(), _> {
-            let admissions = tx.admit()?;
+            let admissions = tx.admit(None)?;
             tx.remove_waiter(waiting)?;
             tx.add_grant("test", admissions[0].cores)?;
             tx.set_capacity_left(0)?;
@@ -1446,5 +1513,99 @@ mod tests {
 
         assert_eq!(rows(&dir, id(&owner)), [1, 1, 0]);
         assert_eq!(rows(&dir, id(&other)), [1, 0, 0]);
+    }
+
+    fn idle(idle_cores: u32, window_began_ms: u64) -> Measurement {
+        Measurement {
+            idle_cores,
+            window_began_ms,
+        }
+    }
+
+    /// Runs admission with `measurement` in a transaction that is then rolled back, as
+    /// (sequence, cores, by idle).
+    fn admitted_on(handle: &mut Handle, measurement: Measurement) -> Vec<(u64, u32, bool)> {
+        let mut admitted = Vec::new();
+        let rolled_back = handle.transact(|tx| -> Result<(), _> {
+            admitted = tx
+                .admit(Some(measurement))?
+                .into_iter()
+                .map(|admission| (admission.sequence, admission.cores, admission.by_idle))
+                .collect();
+            Err(LedgerError::Failed(anyhow!("rolled back")))
+        });
+        assert!(matches!(rolled_back, Err(LedgerError::Failed(_))));
+        admitted
+    }
+
+    /// The time of the latest idle admission recorded in the ledger, if any.
+    fn idle_admitted(dir: &TempDir) -> Option<u64> {
+        raw(dir)
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                [IDLE_ADMITTED_MS],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .unwrap()
+            .map(|value| value as u64)
+    }
+
+    // Limit 2 and factor 2.0, so idle admission lifts the total to at most 4.
+    #[test]
+    fn a_window_begun_before_the_latest_idle_admission_is_ignored_by_every_handle() {
+        let dir = TempDir::new().unwrap();
+        let mut handles = [(); 3].map(|()| Handle::open(dir.path(), 2, 2.0, 9).unwrap());
+        grant(&mut handles[0], "hold", 2);
+        let first = queue(&mut handles[0], "first", 1, 1);
+        let before = wall_clock_ms();
+        let started = handles[0]
+            .transact(|tx| {
+                let admissions = tx.admit(Some(idle(8, 1)))?;
+                for admission in &admissions {
+                    tx.remove_waiter(admission.sequence)?;
+                    tx.add_grant("first", admission.cores)?;
+                }
+                Ok(admissions)
+            })
+            .unwrap();
+        assert_eq!(started.len(), 1);
+        assert!(started[0].sequence == first && started[0].by_idle);
+        let at = idle_admitted(&dir).expect("the idle admission recorded no time");
+        assert!(
+            at >= before,
+            "recorded {at}, before the transaction at {before}"
+        );
+
+        // Grants total 3, so each handle's waiter has room for one more core.
+        for handle in &mut handles {
+            let waiting = queue(handle, "next", 1, 1);
+            assert_eq!(admitted_on(handle, idle(8, at - 1)), []);
+            assert_eq!(admitted_on(handle, idle(8, at)), []);
+            assert_eq!(admitted_on(handle, idle(8, at + 1)), [(waiting, 1, true)]);
+            handle.transact(|tx| tx.remove_waiter(waiting)).unwrap();
+        }
+        assert_eq!(idle_admitted(&dir), Some(at));
+    }
+
+    #[test]
+    fn an_idle_admission_rolled_back_records_no_time() {
+        let dir = TempDir::new().unwrap();
+        let mut handle = Handle::open(dir.path(), 1, 2.0, 9).unwrap();
+        grant(&mut handle, "hold", 1);
+        let waiting = queue(&mut handle, "test", 1, 1);
+
+        let failed = handle.transact(|tx| -> Result<(), _> {
+            let admissions = tx.admit(Some(idle(4, 1)))?;
+            assert!(admissions[0].by_idle);
+            tx.remove_waiter(waiting)?;
+            tx.add_grant("test", admissions[0].cores)?;
+            Err(LedgerError::Failed(anyhow!("the command failed to start")))
+        });
+
+        assert!(matches!(failed, Err(LedgerError::Failed(_))));
+        assert_eq!(idle_admitted(&dir), None);
+        assert_eq!(rows(&dir, id(&handle)), [1, 1, 1]);
+        assert_eq!(handle.transact(|tx| tx.idle_admitted_ms()).unwrap(), 0);
     }
 }

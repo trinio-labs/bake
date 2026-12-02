@@ -14,8 +14,17 @@ pub struct Process {
     /// The machine limit the process read at start. `None` for a process
     /// running without the limit, whose capacity alone bounds its grants.
     pub machine_limit: Option<u32>,
+    /// The most the total of CPU grants may reach through an idle admission of
+    /// this process's waiter: see [`idle_bound`].
+    pub idle_bound: u32,
     /// Cores the process may still grant under its effective `maxParallel`.
     pub capacity_left: u32,
+}
+
+/// The machine limit multiplied by the overcommit factor, rounded down.
+pub fn idle_bound(machine_limit: u32, overcommit_factor: f64) -> u32 {
+    // The cast rounds toward zero and saturates at `u32::MAX`.
+    (f64::from(machine_limit) * overcommit_factor) as u32
 }
 
 /// The CPU grant of one running recipe command.
@@ -43,6 +52,8 @@ pub struct Admission {
     pub sequence: u64,
     pub process: u64,
     pub cores: u32,
+    /// Whether the grant comes from idle admission, beyond the machine limit.
+    pub by_idle: bool,
 }
 
 /// An in-memory ledger of processes, grants and waiters.
@@ -106,7 +117,14 @@ impl Ledger {
 /// smallest grant, the oldest on ties, never above its ceiling, its process's
 /// capacity left, or the lowest machine limit among the processes of all
 /// admitted waiters.
-pub fn admit(ledger: &Ledger) -> Vec<Admission> {
+///
+/// `idle` is the process and the idle cores it measured over its latest idle
+/// window. When the walk stops at a waiter before admitting any, and `idle`
+/// was measured by that waiter's own process, the waiter is considered for
+/// idle admission: it is granted the smallest of its ceiling, its process's
+/// capacity left, the idle cores and the room the total of CPU grants leaves
+/// under its process's idle bound, provided that is at least its floor.
+pub fn admit(ledger: &Ledger, idle: Option<(u64, u32)>) -> Vec<Admission> {
     let total: u32 = ledger.grants.iter().map(|grant| grant.cores).sum();
     let mut capacity: BTreeMap<u64, u32> = ledger
         .processes
@@ -134,6 +152,12 @@ pub fn admit(ledger: &Ledger) -> Vec<Admission> {
         if let Some(limit) = limit
             && waiter.floor > limit.saturating_sub(total + admitted_cores)
         {
+            if admitted.is_empty() {
+                // Nothing admitted in this pass leaves no slot over to give out.
+                return idle_admission(process, waiter, total, idle)
+                    .into_iter()
+                    .collect();
+            }
             break;
         }
         *capacity_left -= waiter.floor;
@@ -144,6 +168,7 @@ pub fn admit(ledger: &Ledger) -> Vec<Admission> {
                 sequence: waiter.sequence,
                 process: waiter.process,
                 cores: waiter.floor,
+                by_idle: false,
             },
             waiter.ceiling,
         ));
@@ -174,6 +199,33 @@ pub fn admit(ledger: &Ledger) -> Vec<Admission> {
         .collect()
 }
 
+/// The idle admission of `waiter` of `process`, the oldest waiter left once
+/// waiters passed over for capacity are set aside, whose floor does not fit
+/// the free slots. `None` unless `idle` was measured by `process` and leaves
+/// room for the floor.
+fn idle_admission(
+    process: &Process,
+    waiter: &Waiter,
+    total: u32,
+    idle: Option<(u64, u32)>,
+) -> Option<Admission> {
+    let (measured_by, idle_cores) = idle?;
+    if measured_by != process.id {
+        return None;
+    }
+    let cores = waiter
+        .ceiling
+        .min(process.capacity_left)
+        .min(idle_cores)
+        .min(process.idle_bound.saturating_sub(total));
+    (cores >= waiter.floor).then_some(Admission {
+        sequence: waiter.sequence,
+        process: process.id,
+        cores,
+        by_idle: true,
+    })
+}
+
 /// The lower of two optional machine limits, where `None` imposes no limit.
 fn lowest(a: Option<u32>, b: Option<u32>) -> Option<u32> {
     a.into_iter().chain(b).min()
@@ -185,8 +237,8 @@ mod tests {
     use test_case::test_case;
 
     /// Builds a ledger from tuples: processes as (id, machine limit, capacity
-    /// left), grants as (process, cores), waiters as (sequence, process,
-    /// floor, ceiling).
+    /// left), each with an overcommit factor of 1.0, grants as (process,
+    /// cores), waiters as (sequence, process, floor, ceiling).
     fn ledger(
         processes: &[(u64, Option<u32>, u32)],
         grants: &[(u64, u32)],
@@ -197,6 +249,7 @@ mod tests {
             ledger.add_process(Process {
                 id,
                 machine_limit,
+                idle_bound: machine_limit.unwrap_or(0),
                 capacity_left,
             });
         }
@@ -227,8 +280,28 @@ mod tests {
                 sequence,
                 process,
                 cores,
+                by_idle: false,
             })
             .collect()
+    }
+
+    /// Builds a ledger like [`ledger`], with processes as (id, machine limit,
+    /// overcommit factor, capacity left).
+    fn idle_ledger(
+        processes: &[(u64, u32, f64, u32)],
+        grants: &[(u64, u32)],
+        waiters: &[(u64, u64, u32, u32)],
+    ) -> Ledger {
+        let mut ledger = ledger(&[], grants, waiters);
+        for &(id, machine_limit, overcommit_factor, capacity_left) in processes {
+            ledger.add_process(Process {
+                id,
+                machine_limit: Some(machine_limit),
+                idle_bound: idle_bound(machine_limit, overcommit_factor),
+                capacity_left,
+            });
+        }
+        ledger
     }
 
     // Running recipes hold 7 of 9 slots, one of them 2. "test" needs 4, then
@@ -287,9 +360,106 @@ mod tests {
         expected: &[(u64, u64, u32)],
     ) {
         assert_eq!(
-            admit(&ledger(processes, grants, waiters)),
+            admit(&ledger(processes, grants, waiters), None),
             admissions(expected)
         );
+    }
+
+    // Processes as (id, machine limit, overcommit factor, capacity left); `idle` as (process
+    // that measured, idle cores); admissions as (sequence, process, cores, by idle).
+    //
+    // Limit 2, factor 1.5: two running recipes hold both slots, and one without a CPU request waits.
+    #[test_case(&[(1, 2, 1.5, 0), (2, 2, 1.5, 9)], &[(1, 1), (1, 1)], &[(1, 2, 1, 1)], Some((2, 1)), &[(1, 2, 1, true)] ; "one idle core admits a one-core waiter to a total of 3")]
+    // Limit 9, factor 1.5, so the total may reach 13.
+    #[test_case(&[(1, 9, 1.5, 0), (2, 9, 1.5, 9)], &[(1, 9)], &[(1, 2, 3, 9)], Some((2, 7)), &[(1, 2, 4, true)] ; "a waiter starts on cores a running recipe is not using")]
+    #[test_case(&[(1, 9, 1.5, 0), (2, 9, 1.5, 9)], &[(1, 9)], &[(1, 2, 3, 9)], Some((2, 1)), &[] ; "a busy machine admits nobody beyond the limit")]
+    #[test_case(&[(1, 9, 1.5, 1), (2, 9, 1.5, 9)], &[(1, 8)], &[(1, 2, 3, 9)], Some((2, 7)), &[(1, 2, 5, true)] ; "a waiter starts by idle admission when fewer slots are free than its floor")]
+    #[test_case(&[(1, 9, 1.5, 0), (2, 9, 1.5, 9)], &[(1, 9)], &[(1, 2, 4, 9)], Some((2, 3)), &[] ; "fewer idle cores than the floor do not admit it")]
+    #[test_case(&[(1, 9, 1.5, 0), (2, 9, 1.5, 9)], &[(1, 9), (1, 4)], &[(1, 2, 1, 1)], Some((2, 6)), &[] ; "the bound stops a second idle admission")]
+    #[test_case(&[(1, 9, 1.0, 0), (2, 9, 1.0, 9)], &[(1, 9)], &[(1, 2, 1, 1)], Some((2, 8)), &[] ; "a factor of 1.0 turns idle admission off")]
+    // B (1 to 1) has waited longer than C (1 to 1), in different processes.
+    #[test_case(&[(1, 9, 1.5, 0), (2, 9, 1.5, 9), (3, 9, 1.5, 9)], &[(1, 9)], &[(1, 2, 1, 1), (2, 3, 1, 1)], Some((2, 7)), &[(1, 2, 1, true)] ; "only the older of two waiters starts on one measurement")]
+    #[test_case(&[(1, 9, 1.5, 0), (2, 9, 1.5, 8), (3, 9, 1.5, 9)], &[(1, 9), (2, 1)], &[(2, 3, 1, 1)], None, &[] ; "the younger waiter waits without a new measurement")]
+    #[test_case(&[(1, 9, 1.5, 0), (2, 9, 1.5, 8), (3, 9, 1.5, 9)], &[(1, 9), (2, 1)], &[(2, 3, 1, 1)], Some((3, 1)), &[(2, 3, 1, true)] ; "the younger waiter starts on a new measurement")]
+    // Each term of the grant binds in turn, all slots of limit 9 held.
+    #[test_case(&[(1, 9, 1.5, 0), (2, 9, 1.5, 9)], &[(1, 9)], &[(1, 2, 1, 2)], Some((2, 7)), &[(1, 2, 2, true)] ; "the ceiling bounds the grant")]
+    #[test_case(&[(1, 9, 1.5, 0), (2, 9, 1.5, 3)], &[(1, 9)], &[(1, 2, 1, 9)], Some((2, 7)), &[(1, 2, 3, true)] ; "the process capacity bounds the grant")]
+    #[test_case(&[(1, 9, 1.5, 0), (2, 9, 1.5, 9)], &[(1, 9)], &[(1, 2, 1, 9)], Some((2, 2)), &[(1, 2, 2, true)] ; "the idle cores bound the grant")]
+    #[test_case(&[(1, 9, 1.5, 0), (2, 9, 1.5, 9)], &[(1, 9), (1, 2)], &[(1, 2, 1, 9)], Some((2, 7)), &[(1, 2, 2, true)] ; "the room under the bound bounds the grant")]
+    #[test_case(&[(1, 9, 1.5, 0), (2, 9, 1.5, 9)], &[(1, 9), (1, 6)], &[(1, 2, 1, 9)], Some((2, 7)), &[] ; "a total above the bound leaves no room")]
+    #[test_case(&[(1, 4, 2.0, 0), (2, 4, 2.0, 9)], &[(1, 4)], &[(1, 2, 1, 9)], Some((2, 7)), &[(1, 2, 4, true)] ; "a factor of 2 doubles the limit")]
+    // Only the oldest waiter, and only when nothing was admitted before it.
+    #[test_case(&[(1, 9, 1.5, 9), (2, 9, 1.5, 9)], &[(1, 9)], &[(1, 1, 3, 9), (2, 2, 1, 1)], Some((2, 7)), &[] ; "a younger waiter is never admitted by idle")]
+    #[test_case(&[(1, 9, 1.5, 9)], &[(1, 7)], &[(1, 1, 1, 1), (2, 1, 3, 3)], Some((1, 7)), &[(1, 1, 1, false)] ; "no idle admission after a waiter is admitted in the same pass")]
+    #[test_case(&[(1, 9, 1.5, 9)], &[(1, 5)], &[(1, 1, 1, 9)], Some((1, 7)), &[(1, 1, 4, false)] ; "a waiter that fits the free slots is admitted within the limit")]
+    #[test_case(&[(1, 9, 1.5, 2), (2, 9, 1.5, 9)], &[(1, 9)], &[(1, 1, 5, 9), (2, 2, 1, 1)], Some((2, 7)), &[(2, 2, 1, true)] ; "a waiter passed over for capacity does not stop idle admission of the next")]
+    // Only the waiter's own process, with its own measurement.
+    #[test_case(&[(1, 9, 1.5, 9), (2, 9, 1.5, 9)], &[(2, 9)], &[(1, 1, 1, 1)], Some((2, 7)), &[] ; "another process's measurement admits nobody")]
+    #[test_case(&[(1, 9, 1.5, 9), (2, 9, 1.5, 9)], &[(2, 9)], &[(1, 1, 1, 1)], None, &[] ; "no measurement admits nobody")]
+    // Mixed limits: P1 under limit 2 (bound 3), P2 under limit 8 (bound 12).
+    #[test_case(&[(1, 2, 1.5, 9), (2, 8, 1.5, 9)], &[(2, 8)], &[(1, 2, 1, 4)], Some((2, 6)), &[(1, 2, 4, true)] ; "a higher limit lifts the total above a lower bound")]
+    #[test_case(&[(1, 2, 1.5, 9), (2, 8, 1.5, 9)], &[(2, 8)], &[(1, 1, 1, 4)], Some((1, 6)), &[] ; "a lower limit keeps its waiter within its own bound")]
+    #[test_case(&[(1, 2, 1.5, 9), (2, 8, 1.5, 9)], &[(2, 2)], &[(1, 1, 1, 4)], Some((1, 6)), &[(1, 1, 1, true)] ; "a lower limit admits up to its own bound")]
+    // Mixed factors under limit 4: P1 at 2.0 (bound 8), P2 at 1.0 (bound 4).
+    #[test_case(&[(1, 4, 2.0, 9), (2, 4, 1.0, 9)], &[(1, 4)], &[(1, 2, 1, 9)], Some((2, 7)), &[] ; "a factor of 1.0 keeps its waiter at the limit beside a higher factor")]
+    fn admits_by_idle(
+        processes: &[(u64, u32, f64, u32)],
+        grants: &[(u64, u32)],
+        waiters: &[(u64, u64, u32, u32)],
+        idle: Option<(u64, u32)>,
+        expected: &[(u64, u64, u32, bool)],
+    ) {
+        let expected: Vec<Admission> = expected
+            .iter()
+            .map(|&(sequence, process, cores, by_idle)| Admission {
+                sequence,
+                process,
+                cores,
+                by_idle,
+            })
+            .collect();
+        assert_eq!(
+            admit(&idle_ledger(processes, grants, waiters), idle),
+            expected
+        );
+    }
+
+    #[test]
+    fn an_idle_admission_never_lifts_the_total_above_its_process_bound() {
+        for (limit, factor) in [(1, 1.0), (1, 2.0), (2, 1.5), (4, 1.25), (9, 1.5), (8, 3.0)] {
+            let (bound, most) = (idle_bound(limit, factor), limit * 3 + 2);
+            for total in 0..=most {
+                for (floor, ceiling) in [(1, 1), (1, 4), (2, 3), (3, 9)] {
+                    for capacity in [floor, floor + 2, 99] {
+                        for idle in 0..=most {
+                            // Another process, under limit 1, holds the grants.
+                            let ledger = idle_ledger(
+                                &[(1, 1, 1.0, 0), (2, limit, factor, capacity)],
+                                &[(1, total)],
+                                &[(1, 2, floor, ceiling)],
+                            );
+                            for Admission { cores, by_idle, .. } in admit(&ledger, Some((2, idle)))
+                            {
+                                let most_cores = ceiling.min(capacity);
+                                if by_idle {
+                                    assert!(
+                                        total + cores <= bound,
+                                        "{total} + {cores} above {bound}"
+                                    );
+                                    assert!(floor <= cores && cores <= most_cores.min(idle));
+                                } else {
+                                    assert!(
+                                        total + cores <= limit,
+                                        "{total} + {cores} above {limit}"
+                                    );
+                                    assert!(floor <= cores && cores <= most_cores);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -300,13 +470,13 @@ mod tests {
             &[(2, 2)],
             &[(1, 3, 2, 2), (2, 1, 1, 1)],
         );
-        assert_eq!(admit(&ledger), admissions(&[]));
+        assert_eq!(admit(&ledger, None), admissions(&[]));
 
         ledger.remove_grant(2, "running0");
-        assert_eq!(admit(&ledger), admissions(&[(1, 3, 2)]));
+        assert_eq!(admit(&ledger, None), admissions(&[(1, 3, 2)]));
 
         ledger.remove_waiter(1);
-        assert_eq!(admit(&ledger), admissions(&[(2, 1, 1)]));
+        assert_eq!(admit(&ledger, None), admissions(&[(2, 1, 1)]));
 
         ledger.add_waiter(Waiter {
             sequence: 3,
@@ -316,6 +486,6 @@ mod tests {
             ceiling: 2,
         });
         ledger.remove_process(1);
-        assert_eq!(admit(&ledger), admissions(&[(3, 3, 2)]));
+        assert_eq!(admit(&ledger, None), admissions(&[(3, 3, 2)]));
     }
 }

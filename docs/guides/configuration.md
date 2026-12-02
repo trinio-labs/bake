@@ -90,8 +90,8 @@ my-project/
 
 #### Tool Configuration
 
-- **`maxParallel`** - Maximum recipes to run simultaneously (default: CPU cores - 1)
-- **`fastFail`** - Stop all execution on first failure (default: `true`)
+- **`maxParallel`** - Maximum cores granted to running recipe commands at once, so a recipe that declares no `cpus` counts as one (default: CPU cores - 1, never below 1). `-j`/`--jobs` overrides it. See [CPU requests and the machine limit](#cpu-requests-and-the-machine-limit)
+- **`fastFail`** - Stop all execution on first failure, including the commands already running (default: `true`)
 - **`verbose`** - Enable detailed output (default: `false`)
 - **`cleanEnvironment`** - Run recipes with clean environment variables (default: `false`)
 - **`minVersion`** - Minimum Bake version required (default: none)
@@ -333,10 +333,60 @@ recipes:
 - **`outputs`** - Glob patterns for output files (affects caching)
 - **`dependencies`** - List of recipes that must run first
 - **`environment`** - Environment variables to include
-- **`cpus`** - CPU request: an integer, or `{min, max}` for a floor and ceiling (default `1`). `BAKE_CPUS` never affects the cache key
+- **`cpus`** - CPU request: an integer, or `{min, max}` for a floor and ceiling (default `1`). The command receives its CPU grant in `BAKE_CPUS`, which never affects the cache key
 - **`variables`** - Recipe-specific variable definitions
 - **`overrides`** - Environment-specific variable overrides for this recipe
 - **`template`** - Use a recipe template instead of `run` command
+
+### CPU requests and the machine limit
+
+A recipe declares how many cores it can use with `cpus`:
+
+```yaml
+recipes:
+  compile:
+    cpus: 4                  # 4 cores, lowered only to fit a smaller limit
+    run: cargo build
+  test:
+    cpus: {min: 2, max: 8}   # starts with at least 2, uses up to 8
+    run: cargo test
+```
+
+An integer is both the floor (the fewest cores the recipe will start with) and the ceiling (the most it can use). With `{min, max}` they are separate, and a missing `max` defaults to the capacity of the bake process, which is the effective `maxParallel` or a lower `BAKE_CPUS` that bake inherited. A floor above that capacity, or above the machine limit described below, is lowered to fit, and with `verbose` on bake prints each one it lowered. The command starts with a CPU grant, the number of cores bake decided it may use, and finds it in the `BAKE_CPUS` environment variable, so `cargo test --jobs $BAKE_CPUS` or `make -j$BAKE_CPUS` just works. `BAKE_CPUS` is left out of cache keys, so a different grant does not invalidate a cached result.
+
+`maxParallel` (or `-j`) bounds the total cores granted to running commands, not the number of commands. For recipes without `cpus` each command gets one core, so nothing changes for them. The effective value is at least 1.
+
+A bake started by a recipe command inherits `BAKE_CPUS`, keeps its own grants within that value and takes no machine slots, since the parent already holds them. It refuses to run when `BAKE_CPUS` is not a positive whole number.
+
+#### Machine limit
+
+Bake processes of one user on one machine share a machine limit, the most cores granted at once to recipe commands across all of them. Several bakes started together (in different worktrees, say) therefore no longer each claim every core. Each core of the limit is a machine slot, held while a command runs. A recipe whose floor does not fit the free machine slots waits, and waiters start in the order they began waiting.
+
+Configure it in `~/.bake/config.yaml`:
+
+```yaml
+machineLimit: 6          # a whole number of at least 1, or off
+overcommitFactor: 1.5    # a finite number of at least 1.0
+```
+
+- **`machineLimit`** - Defaults to the machine's cores minus one, at least 1. `off` removes the limit.
+- **`overcommitFactor`** - Defaults to 1.5. See idle admission below. `1.0` turns idle admission off.
+
+Unknown keys and bad values are refused with the file and line. Setting `BAKE_NO_MACHINE_LIMIT` to any non-empty value opts a single process out of the limit, so it is bounded only by its own `maxParallel`.
+
+Idle admission lets the oldest waiter start beyond the machine limit when the machine has spare capacity, without changing the order in which waiters start. When the oldest waiter does not fit the free machine slots, bake compares the operating system's CPU counters over a 10-second idle window, and if the idle cores it finds (rounded down) cover the recipe's floor, the recipe starts beyond the machine limit. Its grant is the smallest of its ceiling, the process capacity, the idle cores, and the room left under the machine limit multiplied by the overcommit factor. After one such start, no other happens until a measurement taken entirely after it shows idle cores again.
+
+The shared state lives in `~/.bake/machine.db`, with one lock file per process under `~/.bake/machine/`. When that state cannot be used, bake warns once and runs without the machine limit instead of failing. The machine limit is supported on macOS and Linux.
+
+While recipes wait, a terminal shows `(waiting for machine slots)` on their spinners. When output is not a terminal, or `verbose` is on, bake prints one line the first time a recipe waits. A run in which something waited ends with a line such as `Waited 12.0s for machine slots`, and a cancelled run prints neither summary nor wait line.
+
+After a run that is not cancelled, bake prints a "CPU grants" table of every recipe granted more than one core, with its grant and the average cores it actually used (`unknown` when the operating system does not report CPU time). A run with no such recipe prints no table. Use it to see whether a declared `cpus` is worth it.
+
+#### Cancelling and standard input
+
+Ctrl-C, SIGTERM to bake, and a failure with `fastFail` on all stop every running command together with the processes left in its process group: SIGTERM first, then SIGKILL after 5 seconds. Recipes that have not started never start. A daemon that moves itself out of the process group is not stopped.
+
+A recipe command reads an empty standard input (`/dev/null`) when bake's own standard input is a terminal, so a command cannot hang on a terminal read. When input is piped into bake, the commands inherit it.
 
 ### Dependencies
 

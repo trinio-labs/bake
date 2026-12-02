@@ -27,10 +27,11 @@
 // admission runs in the same transaction, so it is running, or waiting when the machine
 // limit holds it back or a recipe admitted before it in that pass took the capacity its floor
 // needs (7).
-// (1) A hit is restored. A miss whose floor equals its ceiling enters the queue at once. A
-//     ranged miss is ready, not sized, until the level's last answer, and enters the queue
-//     at once when its own answer is that last one. A recipe with caching off is a miss
-//     answered when the level starts; a failed lookup is a miss.
+// (1) A hit is restored. A fixed miss, whose floor equals its ceiling lowered to the machine
+//     limit, enters the queue at once. A ranged miss is ready, not sized, until the level's
+//     last answer, and enters the queue at once when its own answer is that last one. A
+//     recipe with caching off is a miss answered when the level starts; a failed lookup is a
+//     miss.
 // (2) Its own answer comes first, so the last answer of the level is its own (1).
 // (3) A restore holds no capacity and the level's answers do not wait for it.
 // (4) The recipe is a miss answered at the moment of the failure (1): a ranged one waits for
@@ -53,21 +54,34 @@
 //     would have written is, and the next poll or event writes it. A recipe that became ready
 //     stays ready and an exited command's cores stay free; no recipe starts. Polls run while
 //     the exited command's grant row is still to delete.
-// (11) Another process released slots, or left the ledger.
+// (11) Another process released slots, or left the ledger. The oldest waiter whose floor does
+//     not fit may also start beyond the machine limit by idle admission (14).
 // (12) "Ledger lost" is any event whose transaction failed otherwise. The process prints a
 //     warning, leaves the shared ledger and carries on with one in memory holding the grants
 //     of its running commands. Its waiters go back to the ready list in their queue order,
 //     ahead of the recipes still on it, and the event runs again against the ledger in memory.
 // (13) The waiter is deleted from the ledger first, retried while the ledger is busy, so no
 //     other process waits behind it while the commands stop.
+// (14) The process reads the machine's CPU counters only while it has a waiter in the shared
+//     ledger: a committed transaction that leaves it one begins an idle window, and the first
+//     transaction once the window has passed measures the idle cores over it, hands them to
+//     admission and begins the next window. A measurement handed to a transaction that finds
+//     the ledger busy goes to the next one instead. A window that began no later than the
+//     latest idle admission by any process would be ignored, so it begins again. The window
+//     and any measurement not yet handed on end with the last waiter, when the ledger is lost
+//     and on cancel. Polls keep running while a recipe waits, so no timer of its own drives
+//     the measurement.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use log::debug;
 
-use super::ledger::{Handle, LedgerError, Transaction};
+use super::idle::{
+    Measurement, Snapshot, idle_cores, idle_window_from_env, logical_cpus, read_counters,
+};
+use super::ledger::{Handle, LedgerError, Transaction, wall_clock_ms};
 
 /// How long a cancel waits before it tries again to withdraw its waiters from a busy ledger.
 const CANCEL_RETRY: Duration = Duration::from_millis(10);
@@ -78,14 +92,9 @@ pub struct Request {
     pub recipe: String,
     pub floor: u32,
     pub ceiling: u32,
-}
-
-impl Request {
-    /// Whether the request has a single size, so it needs no other recipe's cache answer
-    /// before it is granted.
-    pub fn is_fixed(&self) -> bool {
-        self.floor == self.ceiling
-    }
+    /// Whether the request has a single size within the machine limit, so it needs no other
+    /// recipe's cache answer before it is granted.
+    pub fixed: bool,
 }
 
 /// A recipe admitted to run with a CPU grant of `cores`.
@@ -133,6 +142,37 @@ pub struct Coordinator {
     queue: Queue,
     /// The warning about the lost shared ledger, until it is taken.
     warning: Option<String>,
+    /// How long the CPU counters are watched for one idle measurement.
+    idle_window: Duration,
+    /// The idle window running while this process has a waiter in the shared ledger.
+    window: Option<Window>,
+    /// The latest idle measurement, until a committed transaction has handed it to admission.
+    measured: Option<Measurement>,
+}
+
+/// An idle window: the CPU counters as it began, and when it began.
+#[derive(Debug)]
+struct Window {
+    counters: Snapshot,
+    /// Wall-clock time in milliseconds since the Unix epoch, read before the counters.
+    began_ms: u64,
+    began: Instant,
+}
+
+impl Window {
+    /// A window beginning now, or `None` when the counters cannot be read.
+    fn begin() -> Option<Window> {
+        let began_ms = wall_clock_ms();
+        let began = Instant::now();
+        let counters = read_counters()
+            .inspect_err(|error| debug!("Cannot read the CPU counters: {error}"))
+            .ok()?;
+        Some(Window {
+            counters,
+            began_ms,
+            began,
+        })
+    }
 }
 
 /// The recipes of this process that the ledger records, or is about to. A transaction
@@ -172,6 +212,9 @@ impl Coordinator {
             next_ready: 0,
             queue: Queue::default(),
             warning: None,
+            idle_window: idle_window_from_env(),
+            window: None,
+            measured: None,
         }
     }
 
@@ -228,6 +271,8 @@ impl Coordinator {
                 Err(error) => self.fall_back(error),
             }
         }
+        self.window = None;
+        self.measured = None;
         self.queue.ready.clear();
         self.unsized_misses.clear();
         self.unanswered = 0;
@@ -288,7 +333,7 @@ impl Coordinator {
     /// misses are held.
     fn make_ready(&mut self, misses: Vec<Request>) {
         let (mut eligible, ranged): (Vec<_>, Vec<_>) =
-            misses.into_iter().partition(Request::is_fixed);
+            misses.into_iter().partition(|request| request.fixed);
         self.unsized_misses.extend(ranged);
         if self.unanswered == 0 {
             eligible.append(&mut self.unsized_misses);
@@ -303,11 +348,19 @@ impl Coordinator {
     /// ledger starts nothing and keeps the queue for the next transaction; a lost one is
     /// replaced by one in memory, against which the transaction runs again.
     fn transact(&mut self) -> Vec<Start> {
+        // A measurement outlives a busy ledger: the ledger checks it is still fresh.
+        self.measured = self.measure().or(self.measured);
+        let measurement = self.measured;
         let mut next = self.queue.clone();
         let capacity = self.capacity;
-        match self.handle.transact(|tx| next.admit(tx, capacity)) {
-            Ok(starts) => {
+        match self.handle.transact(|tx| {
+            let starts = next.admit(tx, capacity, measurement)?;
+            Ok((starts, tx.idle_admitted_ms()?))
+        }) {
+            Ok((starts, idle_admitted_ms)) => {
                 self.queue = next;
+                self.measured = None;
+                self.keep_window(idle_admitted_ms);
                 starts
             }
             Err(LedgerError::Busy) => Vec::new(),
@@ -315,6 +368,40 @@ impl Coordinator {
                 self.fall_back(error);
                 self.transact()
             }
+        }
+    }
+
+    /// The idle cores measured over the idle window once it has passed, from which a new
+    /// window begins. `None` while the window runs, and when the counters cannot be read.
+    fn measure(&mut self) -> Option<Measurement> {
+        let window = self.window.as_ref()?;
+        if window.began.elapsed() < self.idle_window {
+            return None;
+        }
+        let cores = logical_cpus()
+            .inspect_err(|error| debug!("Cannot count the logical CPUs: {error}"))
+            .ok()?;
+        let next = Window::begin()?;
+        let measurement = Measurement {
+            idle_cores: idle_cores(window.counters, next.counters, cores),
+            window_began_ms: window.began_ms,
+        };
+        self.window = Some(next);
+        Some(measurement)
+    }
+
+    /// After a committed transaction, keeps an idle window running while this process has a
+    /// waiter in the shared ledger, and only then. A window that began no later than the
+    /// latest idle admission, at `idle_admitted_ms`, would be ignored, so a new one begins.
+    fn keep_window(&mut self, idle_admitted_ms: u64) {
+        if self.shared_dir.is_none() || self.queue.waiting.is_empty() {
+            self.window = None;
+        } else if self
+            .window
+            .as_ref()
+            .is_none_or(|window| window.began_ms <= idle_admitted_ms)
+        {
+            self.window = Window::begin();
         }
     }
 
@@ -326,6 +413,7 @@ impl Coordinator {
         if let Some(dir) = self.shared_dir.take() {
             self.warning = Some(ledger_warning(&dir, &error));
         }
+        self.window = None;
         let queue = &mut self.queue;
         let running: u32 = queue.grants.values().sum();
         let mut in_memory = Handle::in_memory(self.capacity - running);
@@ -353,12 +441,13 @@ impl Coordinator {
 }
 
 impl Queue {
-    /// The steps of one transaction after the ledger's own sweep. Returns the recipes
-    /// admitted to start.
+    /// The steps of one transaction after the ledger's own sweep, with this process's idle
+    /// measurement if one is due. Returns the recipes admitted to start.
     fn admit(
         &mut self,
         tx: &mut Transaction<'_>,
         capacity: u32,
+        measurement: Option<Measurement>,
     ) -> Result<Vec<Start>, LedgerError> {
         // 2. The grants of the commands that ended are deleted, restoring their capacity.
         if !self.released.is_empty() {
@@ -387,11 +476,11 @@ impl Queue {
             }
         }
 
-        // 5. Admission. A waiter passed over because a recipe admitted before it took the
-        //    capacity its floor needs returns to the ready list, so it waits behind the
-        //    recipes that became ready before it.
+        // 5. Admission, by idle admission too when the measurement allows. A waiter passed over
+        //    because a recipe admitted before it took the capacity its floor needs returns to
+        //    the ready list, so it waits behind the recipes that became ready before it.
         let mut starts = Vec::new();
-        for admission in tx.admit()? {
+        for admission in tx.admit(measurement)? {
             let Some((_, request)) = self.waiting.remove(&admission.sequence) else {
                 continue;
             };
@@ -449,6 +538,7 @@ mod tests {
             recipe: recipe.to_owned(),
             floor,
             ceiling,
+            fixed: floor == ceiling,
         }
     }
 
@@ -883,7 +973,7 @@ mod tests {
         let admitted = other
             .transact(|tx| {
                 tx.add_waiter("test", 4, 4)?;
-                tx.admit()
+                tx.admit(None)
             })
             .unwrap();
         assert_eq!(admitted.len(), 1);
@@ -1023,5 +1113,130 @@ mod tests {
 
         assert_eq!(grant_rows(&dir), []);
         assert_eq!(count(&dir, "processes"), 0);
+    }
+
+    #[test]
+    fn no_idle_window_runs_without_a_waiter() {
+        let dir = TempDir::new().unwrap();
+        let mut coordinator = shared(&dir, 2, 4);
+
+        coordinator.start_level(1, vec![request("a", 1, 1), request("b", 1, 1)]);
+        coordinator.answered(Some(request("c", 3, 3)));
+
+        assert_eq!(waiting(&coordinator), Vec::<&str>::new());
+        assert_eq!(ready(&coordinator), ["c"]);
+        assert!(coordinator.window.is_none());
+    }
+
+    /// A coordinator under limit 2 with a recipe waiting while another process holds both
+    /// slots, and that other process's handle.
+    fn waiting_behind_another(dir: &TempDir) -> (Coordinator, Handle) {
+        let mut other = Handle::open(dir.path(), 2, 1.0, 9).unwrap();
+        other.transact(|tx| tx.add_grant("build", 2)).unwrap();
+        let mut coordinator = shared(dir, 2, 4);
+        coordinator.start_level(0, vec![request("test", 1, 1)]);
+        assert_eq!(waiting(&coordinator), ["test"]);
+        assert!(coordinator.window.is_some());
+        (coordinator, other)
+    }
+
+    #[test_case("admitted" ; "admitted")]
+    #[test_case("cancel" ; "cancel")]
+    #[test_case("lost" ; "ledger lost")]
+    fn the_idle_window_ends_with_the_last_waiter(how: &str) {
+        let dir = TempDir::new().unwrap();
+        let (mut coordinator, mut other) = waiting_behind_another(&dir);
+        coordinator.measured = Some(Measurement {
+            idle_cores: 0,
+            window_began_ms: 1,
+        });
+
+        match how {
+            "admitted" => {
+                other.transact(|tx| tx.remove_grant("build")).unwrap();
+                assert_eq!(coordinator.poll(), starts(&[("test", 1)]));
+            }
+            "cancel" => coordinator.cancel(),
+            _ => {
+                std::fs::remove_file(dir.path().join("machine.db")).unwrap();
+                assert_eq!(coordinator.poll(), starts(&[("test", 1)]));
+            }
+        }
+
+        assert_eq!(waiting(&coordinator), Vec::<&str>::new());
+        assert!(coordinator.window.is_none());
+        assert!(coordinator.measured.is_none());
+    }
+
+    #[test]
+    fn a_measurement_handed_to_a_busy_transaction_goes_to_the_next_one() {
+        // Limit 1 and factor 2.0: another process holds the slot, so the waiter can start only
+        // by idle admission.
+        let dir = TempDir::new().unwrap();
+        let mut other = Handle::open(dir.path(), 1, 2.0, 9).unwrap();
+        other.transact(|tx| tx.add_grant("build", 1)).unwrap();
+        let handle = Handle::open(dir.path(), 1, 2.0, 2).unwrap();
+        let mut coordinator = Coordinator::shared(
+            2,
+            SharedLedger {
+                handle,
+                dir: dir.path().to_owned(),
+                machine_limit: 1,
+            },
+        );
+        coordinator.idle_window = Duration::MAX;
+        assert_eq!(
+            coordinator.start_level(0, vec![request("test", 1, 1)]),
+            starts(&[])
+        );
+        // A measurement due when the ledger turns out busy.
+        coordinator.measured = Some(Measurement {
+            idle_cores: 4,
+            window_began_ms: 1,
+        });
+        let holder = raw(&dir);
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        let busy = coordinator.poll();
+        holder.execute_batch("ROLLBACK").unwrap();
+        let next = coordinator.poll();
+
+        assert_eq!(busy, starts(&[]));
+        assert_eq!(next, starts(&[("test", 1)]));
+        assert!(coordinator.measured.is_none());
+    }
+
+    #[test_case(true ; "an idle admission after the window began")]
+    #[test_case(false ; "an idle admission before the window began")]
+    fn a_window_begun_before_the_latest_idle_admission_begins_again(after: bool) {
+        let dir = TempDir::new().unwrap();
+        let (mut coordinator, _other) = waiting_behind_another(&dir);
+        coordinator.idle_window = Duration::MAX;
+        let (began_ms, began) = coordinator
+            .window
+            .as_ref()
+            .map(|window| (window.began_ms, window.began))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        let idle_admitted_ms = if after { wall_clock_ms() } else { began_ms - 1 };
+        raw(&dir)
+            .execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)",
+                rusqlite::params![
+                    crate::machine::ledger::IDLE_ADMITTED_MS,
+                    idle_admitted_ms as i64
+                ],
+            )
+            .unwrap();
+
+        assert_eq!(coordinator.poll(), starts(&[]));
+
+        let window = coordinator.window.as_ref().unwrap();
+        if after {
+            assert!(window.began > began, "the window did not begin again");
+            assert!(window.began_ms >= idle_admitted_ms);
+        } else {
+            assert_eq!(window.began, began, "the window began again");
+        }
     }
 }
