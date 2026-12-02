@@ -7,9 +7,9 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
-use tokio::sync::{Semaphore, broadcast, oneshot};
+use tokio::sync::{mpsc, oneshot};
 
-use anyhow::bail;
+use anyhow::{anyhow, bail};
 use console::{Color, style};
 use indicatif::{MultiProgress, ProgressBar};
 use log::debug;
@@ -17,28 +17,40 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader},
     process::{ChildStderr, ChildStdout},
     signal::unix::{Signal, SignalKind, signal},
-    task::{JoinHandle, JoinSet},
+    task::{AbortHandle, JoinHandle, JoinSet},
 };
 
 use crate::{
-    cache::{Cache, CacheResult},
+    cache::{Cache, PendingHit, RestoredHit},
     execution_plan,
-    project::{BakeProject, Recipe, RunStatus, Status, config::ToolConfig, hashing::RecipeHasher},
+    machine::process::{Coordinator, Request, Start},
+    project::{
+        BAKE_CPUS_ENV, BakeProject, CpuRequest, Recipe, RunStatus, Status, config::ToolConfig,
+        hashing::RecipeHasher,
+    },
 };
 
 /// Bakes a project by running all recipes and their dependencies.
+///
+/// Each execution level looks up every recipe in the cache at once and restores the hits
+/// without holding any capacity. The misses, and the hits whose restore fails, start as the
+/// process's [`Coordinator`] admits them, each with a CPU grant its command sees as
+/// `BAKE_CPUS`. A command's cores come back as soon as it exits.
 ///
 /// # Arguments
 /// * `project` - An `Arc` wrapped `BakeProject` instance containing project configuration and recipes.
 /// * `cache` - A `Cache` instance for recipe execution caching.
 /// * `execution_plan` - A pre-computed execution plan containing the recipes to execute in dependency order.
 /// * `show_plan` - Whether to show the full execution plan details.
+/// * `process_capacity` - The most cores the grants of this process's running commands may
+///   total, as worked out by [`ToolConfig::process_capacity`]; at least 1 is used.
 ///
 pub async fn bake(
     project: Arc<BakeProject>,
     cache: Cache,
     execution_plan: Vec<Vec<Recipe>>,
     show_plan: bool,
+    process_capacity: usize,
 ) -> anyhow::Result<()> {
     // Create .bake directories
     project.create_project_bake_dirs()?;
@@ -53,16 +65,17 @@ pub async fn bake(
         execution_plan::display_full_execution_plan(&execution_plan)?;
     }
 
+    let capacity = u32::try_from(process_capacity).unwrap_or(u32::MAX).max(1);
+
     // Display parallel execution settings in verbose mode
     if project.config.verbose {
         let available_parallelism = std::thread::available_parallelism().unwrap().get();
-        let effective_max_parallel = project.config.effective_max_parallel();
         println!(
             "🔧 Parallel Execution: {} threads (system: {}, reserved: {}, effective: {})",
-            effective_max_parallel,
+            capacity,
             available_parallelism,
             project.config.reserved_threads,
-            effective_max_parallel
+            project.config.effective_max_parallel()
         );
     }
 
@@ -76,14 +89,19 @@ pub async fn bake(
             recipe_hashes.insert(recipe_fqn, hash);
         }
     }
-    let recipe_hashes = Arc::new(recipe_hashes);
+    let requests = size_requests(&execution_plan, capacity, project.config.verbose)?;
 
-    let arc_cache = Arc::new(cache);
-    let multi_progress = Arc::new(MultiProgress::new());
-    let execution_results: Arc<Mutex<BTreeMap<String, RunStatus>>> =
-        Arc::new(Mutex::new(BTreeMap::new()));
-
-    let commands = Arc::new(Commands::new()); // Also signals Ctrl+C and fast_fail to the tasks.
+    let multi_progress = MultiProgress::new();
+    let mut execution_results: BTreeMap<String, RunStatus> = BTreeMap::new();
+    let (ended_tx, mut ended) = mpsc::unbounded_channel();
+    let baking = Baking {
+        project: project.clone(),
+        cache: Arc::new(cache),
+        recipe_hashes: Arc::new(recipe_hashes),
+        commands: Arc::new(Commands::new(ended_tx)),
+    };
+    let commands = &baking.commands;
+    let mut coordinator = Coordinator::new(capacity);
     // Listened to for the whole run, so a signal between levels is not lost.
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
@@ -99,109 +117,119 @@ pub async fn bake(
             level_recipes.len()
         );
 
-        let mut level_join_set = JoinSet::new();
-        let semaphore = Arc::new(Semaphore::new(project.config.effective_max_parallel()));
-
-        for recipe_to_run in level_recipes {
-            let arc_project_clone = project.clone();
-            let arc_cache_clone = arc_cache.clone();
-            let multi_progress_clone = multi_progress.clone();
-            let results_clone = execution_results.clone();
-            let semaphore_clone = semaphore.clone();
-            let recipe_hashes_clone = recipe_hashes.clone();
-            let commands_clone = commands.clone();
-            let mut task_outer_cancel_rx = commands.cancel_tx.subscribe();
-
-            level_join_set.spawn(async move {
-                let recipe_fqn = recipe_to_run.full_name();
-
-                // Create the progress bar option for this task.
-                let progress_bar_owner = if !arc_project_clone.config.verbose {
-                    Some(
-                        multi_progress_clone.add(
-                            ProgressBar::new_spinner()
-                                .with_message(format!("Baking recipe {recipe_fqn}...")),
-                        ),
-                    )
-                } else {
-                    None
-                };
-                // Clone it for manage_single_recipe_execution if it will be moved there.
-                let progress_bar_for_manage = progress_bar_owner.clone();
-
-                // Listen for cancellation during manage_single_recipe_execution
-                let final_status = tokio::select! {
-                    biased;
-                    _ = task_outer_cancel_rx.recv() => { // Use the task-specific receiver
-                        if let Some(pb) = progress_bar_owner.as_ref() { // Borrow the original owner
-                            pb.finish_with_message(format!(
-                                "Baking recipe {}... {} (cancelled by signal)",
-                                recipe_fqn,
-                                style("∅").yellow()
-                            ));
-                        }
-                        RunStatus {
-                            status: Status::Error,
-                            output: "Cancelled by signal (e.g. Ctrl+C or fast_fail)".to_string(),
-                        }
-                    }
-                    // Pass the cloned progress_bar to manage_single_recipe_execution.
-                    status = manage_single_recipe_execution(
-                        recipe_to_run.clone(),
-                        arc_project_clone,
-                        arc_cache_clone,
-                        recipe_hashes_clone,
-                        semaphore_clone,
-                        commands_clone,
-                        progress_bar_for_manage, // Pass the clone that can be moved
-                    ) => status,
-                };
-
-                results_clone
-                    .lock()
-                    .unwrap()
-                    .insert(recipe_fqn.clone(), final_status.clone());
-                final_status
+        // Lookups, restores and commands of this level, each in a task of its own.
+        let mut tasks = JoinSet::new();
+        let mut level = BTreeMap::new();
+        let mut misses = Vec::new();
+        for recipe in level_recipes {
+            let recipe_fqn = recipe.full_name();
+            let progress_bar = (!project.config.verbose).then(|| {
+                multi_progress.add(
+                    ProgressBar::new_spinner()
+                        .with_message(format!("Baking recipe {recipe_fqn}...")),
+                )
             });
+            if recipe.cache.is_some() {
+                baking.look_up(&mut tasks, recipe_fqn.clone());
+            } else {
+                misses.push(requests[&recipe_fqn].clone());
+            }
+            level.insert(
+                recipe_fqn,
+                LevelRecipe {
+                    recipe,
+                    progress_bar,
+                },
+            );
         }
+        let starts = coordinator.start_level(tasks.len(), misses);
+        baking.start(&mut tasks, &level, starts);
 
-        // Level processing loop: Simplified select! and centralized fast-fail logic.
         let mut level_failed_due_to_error_or_panic = false;
         // Written only once the level's commands are no longer running.
         let mut task_panics = Vec::new();
-        while let Some(join_result) = tokio::select! {
-            biased;
-            // Prefer a cancel signal over the next completed task.
-            _ = cancel_requested(&mut interrupt, &mut terminate) => {
-                let unstopped = cancel_level(&commands, &mut level_join_set).await;
-                // Ignores a failed write: bake exits non-zero either way.
-                let _ = writeln!(std::io::stdout(), "Cancel requested, stopped running recipes.");
-                report_level_problems(&task_panics, &unstopped);
-                bail!("Bake process cancelled by user.");
-            },
-            // Then, process the next completed task.
-            res = level_join_set.join_next() => res,
-        } {
-            match join_result {
-                Ok(recipe_final_status) => {
-                    debug!("Recipe finished: {recipe_final_status:?}");
-                    if recipe_final_status.status == Status::Error {
-                        overall_success = false;
-                        level_failed_due_to_error_or_panic = true;
-                    }
-                }
-                Err(join_err) => {
-                    debug!("Task join error: {join_err:?}");
-                    if !join_err.is_cancelled() {
-                        overall_success = false;
-                        level_failed_due_to_error_or_panic = true;
-                        task_panics.push(format!("A baking task panicked: {join_err}"));
-                    }
-                }
-            }
-            // If fast_fail is enabled and an error/panic occurred, stop the level and bail.
-            if level_failed_due_to_error_or_panic && project.config.fast_fail {
+        loop {
+            // The level ends once every task has finished and every command's end is taken.
+            let level_done = tasks.is_empty() && coordinator.is_idle();
+            if level_done || (level_failed_due_to_error_or_panic && project.config.fast_fail) {
                 break;
+            }
+            tokio::select! {
+                biased;
+                // Prefer a cancel signal over everything else.
+                _ = cancel_requested(&mut interrupt, &mut terminate) => {
+                    coordinator.cancel();
+                    let unstopped = cancel_level(commands, &mut tasks).await;
+                    finish_cancelled(&level);
+                    // Ignores a failed write: bake exits non-zero either way.
+                    let _ = writeln!(std::io::stdout(), "Cancel requested, stopped running recipes.");
+                    report_level_problems(&task_panics, &unstopped);
+                    bail!("Bake process cancelled by user.");
+                },
+                // Then a command's end, which may come long before its output ends.
+                Some(end) = ended.recv() => match end.exit_code {
+                    Some(code) if code != 0 && project.config.fast_fail => {
+                        // Its task is aborted by the cancel before it can record this.
+                        if let Some(pb) = level.get(&end.recipe).and_then(|entry| entry.progress_bar.as_ref()) {
+                            pb.finish_with_message(format!(
+                                "Baking recipe {}... {}",
+                                end.recipe,
+                                console::style("✗").red()
+                            ));
+                        }
+                        execution_results.insert(end.recipe.clone(), RunStatus {
+                            status: Status::Error,
+                            output: format!("Recipe {} failed with exit code {}", end.recipe, code),
+                        });
+                        overall_success = false;
+                        level_failed_due_to_error_or_panic = true;
+                    }
+                    _ => {
+                        let starts = coordinator.ended(&end.recipe);
+                        baking.start(&mut tasks, &level, starts);
+                    }
+                },
+                // Then the next finished task.
+                Some(joined) = tasks.join_next() => match joined {
+                    Ok(Step::Answered { recipe, hit: Some(pending) }) => {
+                        let progress_bar = level[&recipe].progress_bar.clone();
+                        baking.restore(&mut tasks, recipe, pending, progress_bar);
+                        let starts = coordinator.answered(None);
+                        baking.start(&mut tasks, &level, starts);
+                    }
+                    Ok(Step::Answered { recipe, hit: None }) => {
+                        debug!("Cache miss for recipe: {recipe}. Proceeding with execution.");
+                        let starts = coordinator.answered(Some(requests[&recipe].clone()));
+                        baking.start(&mut tasks, &level, starts);
+                    }
+                    Ok(Step::Restored { recipe, restored: Ok(_) }) => {
+                        execution_results.insert(recipe, RunStatus {
+                            status: Status::Done,
+                            output: String::new(),
+                        });
+                    }
+                    Ok(Step::Restored { recipe, restored: Err(e) }) => {
+                        debug!("Cache check error for recipe {recipe}: {e}. Proceeding with execution.");
+                        let starts = coordinator.restore_failed(requests[&recipe].clone());
+                        baking.start(&mut tasks, &level, starts);
+                    }
+                    Ok(Step::Ran { recipe, status }) => {
+                        debug!("Recipe finished: {status:?}");
+                        if status.status == Status::Error {
+                            overall_success = false;
+                            level_failed_due_to_error_or_panic = true;
+                        }
+                        execution_results.insert(recipe, status);
+                    }
+                    Err(join_err) => {
+                        debug!("Task join error: {join_err:?}");
+                        if !join_err.is_cancelled() {
+                            overall_success = false;
+                            level_failed_due_to_error_or_panic = true;
+                            task_panics.push(format!("A baking task panicked: {join_err}"));
+                        }
+                    }
+                },
             }
         }
         debug!("Finished processing level {level_idx} tasks.");
@@ -209,20 +237,182 @@ pub async fn bake(
         // Centralized fast-fail bail for the current level.
         let fast_failed = project.config.fast_fail && !overall_success;
         let unstopped = if fast_failed {
-            cancel_level(&commands, &mut level_join_set).await
+            coordinator.cancel();
+            let unstopped = cancel_level(commands, &mut tasks).await;
+            finish_cancelled(&level);
+            unstopped
         } else {
             Vec::new()
         };
         report_level_problems(&task_panics, &unstopped);
         if fast_failed {
+            commands.report_cpu_grants();
             handle_fast_fail_for_level(&execution_results, level_idx)?;
         }
     }
 
+    commands.report_cpu_grants();
     // Final error reporting based on execution_results.
     process_final_results(&execution_results, overall_success)?;
 
     Ok(())
+}
+
+/// Sizes every recipe's CPU request to the process's `capacity`: a missing ceiling becomes
+/// the capacity, and a floor or ceiling above it is lowered to it. In verbose mode, prints
+/// each recipe whose floor was lowered, with its declared floor and the floor used.
+fn size_requests(
+    execution_plan: &[Vec<Recipe>],
+    capacity: u32,
+    verbose: bool,
+) -> anyhow::Result<BTreeMap<String, Request>> {
+    let cap = capacity as usize;
+    // Sized values are at most the capacity, so they fit.
+    let cores = |n: usize| u32::try_from(n).expect("sized to at most the capacity");
+    let mut requests = BTreeMap::new();
+    for recipe in execution_plan.iter().flatten() {
+        let recipe_fqn = recipe.full_name();
+        let declared = CpuRequest::parse(recipe.cpus.as_ref())
+            .map_err(|err| anyhow!("Recipe '{recipe_fqn}' has an invalid cpus value: {err}"))?;
+        let sized = declared.with_ceiling(cap).clamped(cap);
+        if verbose && sized.floor < declared.floor {
+            println_recipe(
+                &format!(
+                    "CPU floor {} lowered to {} to fit this process's capacity",
+                    declared.floor, sized.floor
+                ),
+                &recipe_fqn,
+            );
+        }
+        let request = Request {
+            recipe: recipe_fqn.clone(),
+            floor: cores(sized.floor),
+            ceiling: cores(sized.ceiling.unwrap_or(cap)),
+        };
+        requests.insert(recipe_fqn, request);
+    }
+    Ok(requests)
+}
+
+/// A recipe of the level being baked, with its progress bar when not in verbose mode.
+struct LevelRecipe {
+    recipe: Recipe,
+    progress_bar: Option<ProgressBar>,
+}
+
+/// What a task of a level hands back to the level loop.
+enum Step {
+    /// The cache answered for `recipe`: a hit to restore, or `None` for a miss.
+    Answered {
+        recipe: String,
+        hit: Option<PendingHit>,
+    },
+    /// Restoring `recipe`'s hit ended.
+    Restored {
+        recipe: String,
+        restored: anyhow::Result<RestoredHit>,
+    },
+    /// `recipe`'s command ran, or could not start, and a successful result was cached.
+    Ran { recipe: String, status: RunStatus },
+}
+
+/// What the tasks of a run share.
+#[derive(Clone)]
+struct Baking {
+    project: Arc<BakeProject>,
+    cache: Arc<Cache>,
+    recipe_hashes: Arc<BTreeMap<String, String>>,
+    commands: Arc<Commands>,
+}
+
+impl Baking {
+    fn action_key(&self, recipe_fqn: &str) -> String {
+        self.recipe_hashes
+            .get(recipe_fqn)
+            .expect("Recipe hash should have been computed")
+            .clone()
+    }
+
+    /// Looks `recipe_fqn` up in the cache, in a task of `tasks`.
+    fn look_up(&self, tasks: &mut JoinSet<Step>, recipe_fqn: String) {
+        let (cache, action_key) = (self.cache.clone(), self.action_key(&recipe_fqn));
+        tasks.spawn(async move {
+            let hit = cache.lookup(&action_key, &recipe_fqn).await;
+            Step::Answered {
+                recipe: recipe_fqn,
+                hit,
+            }
+        });
+    }
+
+    /// Restores a hit for `recipe_fqn`, in a task of `tasks`, and reports it once restored.
+    /// The report is written by the task, not the level loop, and a failed write is ignored,
+    /// so neither a closed nor a stalled standard output holds up stopping the commands.
+    fn restore(
+        &self,
+        tasks: &mut JoinSet<Step>,
+        recipe_fqn: String,
+        pending: PendingHit,
+        progress_bar: Option<ProgressBar>,
+    ) {
+        let (cache, verbose) = (self.cache.clone(), self.project.config.verbose);
+        tasks.spawn(async move {
+            let restored = cache.restore(pending).await;
+            if restored.is_ok() {
+                if let Some(pb) = progress_bar.as_ref() {
+                    pb.finish_with_message(format!(
+                        "Baking recipe {}... {} (cached)",
+                        recipe_fqn,
+                        console::style("✓").green()
+                    ));
+                } else if verbose {
+                    let _ = writeln!(
+                        std::io::stdout().lock(),
+                        "{}: {} (cached)",
+                        recipe_fqn,
+                        console::style("✓").green()
+                    );
+                }
+            }
+            Step::Restored {
+                restored,
+                recipe: recipe_fqn,
+            }
+        });
+    }
+
+    /// Runs each admitted recipe's command with its grant, each in a task of `tasks`.
+    fn start(
+        &self,
+        tasks: &mut JoinSet<Step>,
+        level: &BTreeMap<String, LevelRecipe>,
+        starts: Vec<Start>,
+    ) {
+        for Start { recipe, cores } in starts {
+            let entry = &level[&recipe];
+            let (baking, recipe_to_run) = (self.clone(), entry.recipe.clone());
+            let progress_bar = entry.progress_bar.clone();
+            tasks.spawn(async move {
+                let status =
+                    manage_single_recipe_execution(recipe_to_run, cores, baking, progress_bar)
+                        .await;
+                Step::Ran { recipe, status }
+            });
+        }
+    }
+}
+
+/// Marks the progress bar of every recipe of a cancelled level that had not finished.
+fn finish_cancelled(level: &BTreeMap<String, LevelRecipe>) {
+    for (recipe_fqn, entry) in level {
+        if let Some(pb) = entry.progress_bar.as_ref().filter(|pb| !pb.is_finished()) {
+            pb.finish_with_message(format!(
+                "Baking recipe {}... {} (cancelled)",
+                recipe_fqn,
+                style("∅").yellow()
+            ));
+        }
+    }
 }
 
 /// How long a cancelled run's commands have to stop after SIGTERM before whatever remains in
@@ -248,11 +438,12 @@ async fn cancel_requested(interrupt: &mut Signal, terminate: &mut Signal) {
 /// itself has exited, since a process it started can outlive it. Waits up to another
 /// [`CANCEL_GRACE`] for those groups to empty, then returns the ones that still have processes
 /// bake may not signal. Returns once the exit of every command the run started has been
-/// reported, so no reaper thread outlives bake.
+/// reported, so no reaper thread outlives bake, and once every command's log file is written,
+/// waiting up to another [`CANCEL_GRACE`] for that.
 ///
 /// Writes nothing, so a stalled reader of bake's output cannot hold up stopping the commands;
 /// the caller reports once this returns.
-async fn cancel_level(commands: &Commands, tasks: &mut JoinSet<RunStatus>) -> Vec<libc::pid_t> {
+async fn cancel_level<T: 'static>(commands: &Commands, tasks: &mut JoinSet<T>) -> Vec<libc::pid_t> {
     let mut groups = commands.stop_starting();
     tasks.abort_all();
 
@@ -268,6 +459,14 @@ async fn cancel_level(commands: &Commands, tasks: &mut JoinSet<RunStatus>) -> Ve
         tokio::time::sleep(CANCEL_POLL_INTERVAL).await;
     }
     while tasks.join_next().await.is_some() {}
+
+    // With the groups emptied, each command's output ends and its log file is written, by a
+    // task that outlives the aborted recipe task. Only a group bake could not stop may still
+    // hold the output open.
+    let deadline = Instant::now() + CANCEL_GRACE;
+    while !commands.all_logged() && Instant::now() < deadline {
+        tokio::time::sleep(CANCEL_POLL_INTERVAL).await;
+    }
     groups
 }
 
@@ -316,9 +515,8 @@ fn signal_group(pgid: libc::pid_t, signal: libc::c_int) -> bool {
 /// [`cancel_level`], which stops them.
 struct Commands {
     state: Mutex<CommandsState>,
-    /// Tells recipe tasks the run is cancelled, so one still waiting for a cache lookup or an
-    /// execution slot gives up.
-    cancel_tx: broadcast::Sender<()>,
+    /// Tells the level loop that a recipe's command ended, as soon as it is known.
+    ended: mpsc::UnboundedSender<CommandEnded>,
 }
 
 #[derive(Default)]
@@ -331,6 +529,41 @@ struct CommandsState {
     /// The process id of each started command whose exit has not been reported yet. A cancel
     /// waits for this to empty.
     unreported: HashSet<libc::pid_t>,
+    /// The task that drains each started command's output and writes its log file. A cancel
+    /// waits for these to finish.
+    outputs: Vec<AbortHandle>,
+    /// The CPU grant, and the average cores used or `None` when unknown, of each recipe whose
+    /// command ran with a grant above 1.
+    cpu_grants: BTreeMap<String, (u32, Option<f64>)>,
+}
+
+/// The end of a recipe's command, as the level loop is told of it.
+#[derive(Debug)]
+struct CommandEnded {
+    recipe: String,
+    /// The exit code, -1 when a signal ended the command, or `None` when the command did not
+    /// start or its exit could not be read.
+    exit_code: Option<i32>,
+}
+
+/// Reports a recipe's command as ended, with no exit code, when dropped while it still holds
+/// the recipe's name: the command was refused or failed to spawn, or a panic unwound through
+/// [`Commands::run`] before the command's exit could be reported.
+struct EndUnlessStarted<'a> {
+    commands: &'a Commands,
+    recipe: Option<String>,
+}
+
+impl Drop for EndUnlessStarted<'_> {
+    fn drop(&mut self) {
+        if let Some(recipe) = self.recipe.take() {
+            // The level loop is gone once the run is over; nothing waits for this then.
+            let _ = self.commands.ended.send(CommandEnded {
+                recipe,
+                exit_code: None,
+            });
+        }
+    }
 }
 
 /// Removes a command's process group from the registry when dropped, which happens on every way
@@ -350,10 +583,10 @@ impl Drop for Registered<'_> {
 }
 
 impl Commands {
-    fn new() -> Self {
+    fn new(ended: mpsc::UnboundedSender<CommandEnded>) -> Self {
         Commands {
             state: Mutex::default(),
-            cancel_tx: broadcast::Sender::new(1),
+            ended,
         }
     }
 
@@ -365,14 +598,21 @@ impl Commands {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Runs a recipe's command like [`run_recipe`], tracking its process group so that
-    /// [`cancel_level`] can stop it. Refuses to start the command once the run is cancelled.
+    /// Runs a recipe's command like [`run_recipe`] with a grant of `cpus` cores, tracking its
+    /// process group so that [`cancel_level`] can stop it. Refuses to start the command once
+    /// the run is cancelled. The level loop is told the command ended as soon as it exits,
+    /// before its output is drained, or as soon as it fails to start.
     async fn run(
         self: &Arc<Self>,
         recipe: &Recipe,
         log_file_path: PathBuf,
         config: &ToolConfig,
+        cpus: u32,
     ) -> Result<RecipeRunResult, String> {
+        let mut end_unless_started = EndUnlessStarted {
+            commands: self,
+            recipe: Some(recipe.full_name()),
+        };
         let mut running = {
             // Held while spawning, so a command either starts before a cancel takes its
             // snapshot of the groups or does not start at all.
@@ -383,27 +623,51 @@ impl Commands {
                     recipe.full_name()
                 ));
             }
-            let running = spawn_recipe(recipe, log_file_path, config)?;
+            let running = spawn_recipe(recipe, log_file_path, config, cpus)?;
             state.groups.insert(running.pid);
             state.unreported.insert(running.pid);
+            state.outputs.retain(|output| !output.is_finished());
+            state.outputs.push(running.output.abort_handle());
             running
         };
-        let pgid = running.pid;
+        let (pgid, started) = (running.pid, running.started);
         let _registered = Registered {
             commands: self,
             pgid,
         };
 
-        // The exit report is forwarded by a task of its own, which records it even when a
-        // cancel aborts this recipe's task.
+        // The exit report is forwarded by a task of its own, which records it and tells the
+        // level loop even when a cancel aborts this recipe's task.
         let (exit_tx, exit) = oneshot::channel();
         let reaped = std::mem::replace(&mut running.exit, exit);
         let commands = Arc::clone(self);
+        let recipe_fqn = end_unless_started.recipe.take();
         tokio::spawn(async move {
             let reported = reaped
                 .await
                 .unwrap_or_else(|e| Err(std::io::Error::other(e)));
-            commands.lock().unreported.remove(&pgid);
+            {
+                let mut state = commands.lock();
+                if cpus > 1
+                    && let Some(recipe) = recipe_fqn.as_ref()
+                {
+                    // CPU time over wall time to the exit, not to the end of the output.
+                    let used = reported.as_ref().ok().and_then(|exit| {
+                        let wall = exit.exited.saturating_duration_since(started);
+                        (!wall.is_zero()).then(|| exit.cpu_time.as_secs_f64() / wall.as_secs_f64())
+                    });
+                    state.cpu_grants.insert(recipe.clone(), (cpus, used));
+                }
+                state.unreported.remove(&pgid);
+            }
+            let exit_code = reported
+                .as_ref()
+                .ok()
+                .map(|exit| exit.status.code().unwrap_or(-1));
+            if let Some(recipe) = recipe_fqn {
+                // The level loop is gone once the run is over; nothing waits for this then.
+                let _ = commands.ended.send(CommandEnded { recipe, exit_code });
+            }
             // The recipe's task may be gone; the exit is recorded above either way.
             let _ = exit_tx.send(reported);
         });
@@ -411,30 +675,54 @@ impl Commands {
         wait_recipe(recipe, running, config).await
     }
 
-    /// Refuses every later start, tells the recipe tasks the run is cancelled and returns the
-    /// process groups of the commands whose recipes are in progress.
+    /// Refuses every later start and returns the process groups of the commands whose
+    /// recipes are in progress.
     fn stop_starting(&self) -> Vec<libc::pid_t> {
         let mut state = self.lock();
         state.cancelled = true;
-        self.cancel_tx.send(()).ok();
         state.groups.iter().copied().collect()
+    }
+
+    /// Prints the CPU grant and the cores used of each recipe whose command ran with a grant
+    /// above 1, and nothing when there is none. A failed write is ignored.
+    fn report_cpu_grants(&self) {
+        if let Some(table) = cpu_grants_table(&self.lock().cpu_grants) {
+            let _ = write!(std::io::stdout().lock(), "{table}");
+        }
     }
 
     /// Whether the exit of every command the run started has been reported.
     fn all_exited(&self) -> bool {
         self.lock().unreported.is_empty()
     }
+
+    /// Whether the output of every command the run started has been drained and logged.
+    fn all_logged(&self) -> bool {
+        self.lock()
+            .outputs
+            .iter()
+            .all(|output| output.is_finished())
+    }
+}
+
+/// The table of CPU grants and average cores used, one line per recipe, or `None` when
+/// `cpu_grants` is empty.
+fn cpu_grants_table(cpu_grants: &BTreeMap<String, (u32, Option<f64>)>) -> Option<String> {
+    let width = cpu_grants.keys().map(String::len).max()?;
+    let mut table = "CPU grants:\n".to_owned();
+    for (recipe, (granted, used)) in cpu_grants {
+        let used = used.map_or_else(|| "unknown".to_owned(), |used| format!("{used:.1}"));
+        table += &format!("  {recipe:<width$}   granted {granted}   used {used}\n");
+    }
+    Some(table)
 }
 
 /// Handles fast-fail logic for a specific level
 fn handle_fast_fail_for_level(
-    execution_results: &Arc<Mutex<BTreeMap<String, RunStatus>>>,
+    execution_results: &BTreeMap<String, RunStatus>,
     level_idx: usize,
 ) -> anyhow::Result<()> {
-    let errors = execution_results
-        .lock()
-        .map_err(|e| anyhow::anyhow!("Failed to acquire lock on execution results: {}", e))?;
-    let failed_recipe_msgs: Vec<String> = errors
+    let failed_recipe_msgs: Vec<String> = execution_results
         .iter()
         .filter(|(_, status)| status.status == Status::Error)
         .map(|(fqn, status)| {
@@ -463,14 +751,11 @@ Aborting bake.",
 
 /// Processes final results and reports errors
 fn process_final_results(
-    execution_results: &Arc<Mutex<BTreeMap<String, RunStatus>>>,
+    execution_results: &BTreeMap<String, RunStatus>,
     overall_success: bool,
 ) -> anyhow::Result<()> {
     if !overall_success {
-        let locked_results = execution_results
-            .lock()
-            .map_err(|e| anyhow::anyhow!("Failed to acquire lock on execution results: {}", e))?;
-        let final_errors: Vec<String> = locked_results
+        let final_errors: Vec<String> = execution_results
             .iter()
             .filter_map(|(fqn, status_obj)| {
                 if status_obj.status == Status::Error {
@@ -501,154 +786,104 @@ fn process_final_results(
     Ok(())
 }
 
-/// Manages the execution of a single recipe, including caching, running, progress, and cancellation.
+/// Runs an admitted recipe's command with a CPU grant of `cpus` cores, then stores the result
+/// of a successful run in the cache.
 ///
-/// Only the recipe's own process holds one of the `execution_permits`. Cache lookups (which
-/// may download and restore outputs from a remote store) and the upload after a successful run
-/// happen outside the permit: they are network-bound, the cache already bounds its own transfer
-/// concurrency, and holding an execution slot during a slow restore would starve recipes that
-/// are ready to run.
+/// The cores come back when the command exits, through the level loop, so the upload after
+/// a successful run holds none: it is network-bound, the cache already bounds its own
+/// transfer concurrency, and holding cores during a slow upload would starve recipes that are
+/// ready to run.
 async fn manage_single_recipe_execution(
     recipe_to_run: Recipe,
-    project: Arc<BakeProject>,
-    cache: Arc<Cache>,
-    recipe_hashes: Arc<BTreeMap<String, String>>,
-    execution_permits: Arc<Semaphore>,
-    commands: Arc<Commands>,
+    cpus: u32,
+    baking: Baking,
     progress_bar: Option<ProgressBar>,
 ) -> RunStatus {
-    let mut cancel_rx = commands.cancel_tx.subscribe(); // Receiver for cancellation signals
+    let Baking {
+        project,
+        cache,
+        commands,
+        ..
+    } = &baking;
     let recipe_fqn = recipe_to_run.full_name();
     let mut run_status = RunStatus {
-        status: Status::Idle,
+        status: Status::Running,
         output: String::new(),
     };
+    if let Some(pb) = progress_bar.as_ref() {
+        pb.set_message(format!("Baking recipe {recipe_fqn}... (running)"));
+    }
+    let run_result = commands
+        .run(
+            &recipe_to_run,
+            project.get_recipe_log_path(&recipe_fqn),
+            &project.config,
+            cpus,
+        )
+        .await
+        .and_then(|result| {
+            if result.exit_code == 0 {
+                Ok(result)
+            } else {
+                Err(format!(
+                    "Recipe {} failed with exit code {}",
+                    recipe_fqn, result.exit_code
+                ))
+            }
+        });
+    match run_result {
+        Ok(result) => {
+            run_status.status = Status::Done;
+            if let Some(ref cache_config) = recipe_to_run.cache {
+                // Resolve output paths relative to the cookbook directory.
+                let base_dir = recipe_to_run
+                    .config_path
+                    .parent()
+                    .unwrap_or_else(|| std::path::Path::new("."));
+                let output_paths: Vec<PathBuf> = cache_config
+                    .outputs
+                    .iter()
+                    .map(|output| base_dir.join(output))
+                    .collect();
 
-    tokio::select! {
-        biased; // Prioritize cancellation check
-        _ = cancel_rx.recv() => {
+                if let Err(e) = cache
+                    .put(
+                        &baking.action_key(&recipe_fqn),
+                        &recipe_fqn,
+                        &output_paths,
+                        &result.stdout,
+                        &result.stderr,
+                        result.exit_code,
+                    )
+                    .await
+                {
+                    let err_msg = format!("Cache store error for {recipe_fqn}: {e}");
+                    if let Some(pb) = progress_bar.as_ref() {
+                        pb.println(&err_msg);
+                    } else {
+                        println!("{err_msg}");
+                    }
+                }
+            }
             if let Some(pb) = progress_bar.as_ref() {
                 pb.finish_with_message(format!(
-                    "Baking recipe {}... {} (cancelled)",
+                    "Baking recipe {}... {}",
                     recipe_fqn,
-                    style("∅").yellow()
+                    console::style("✓").green()
                 ));
             }
-            run_status.status = Status::Error;
-            run_status.output = "Cancelled by user or fast_fail".to_string();
         }
-        _ = async {
-            // Check cache for the recipe.
-            if recipe_to_run.cache.is_some() {
-                // Get the action key (hash) for this recipe
-                let action_key = recipe_hashes
-                    .get(&recipe_fqn)
-                    .expect("Recipe hash should have been computed");
-
-                match cache.get(action_key, &recipe_fqn).await {
-                    Ok(CacheResult::Hit { stdout: _, stderr: _, exit_code: _ }) => {
-                        if let Some(pb) = progress_bar.as_ref() {
-                            pb.finish_with_message(format!(
-                                "Baking recipe {}... {} (cached)",
-                                recipe_fqn,
-                                console::style("✓").green()
-                            ));
-                        } else if project.config.verbose {
-                            println!("{}: {} (cached)", recipe_fqn, console::style("✓").green());
-                        }
-                        run_status.status = Status::Done;
-                        return; // Return from the async block, not the whole function
-                    }
-                    Ok(CacheResult::Miss) => {
-                        debug!("Cache miss for recipe: {recipe_fqn}. Proceeding with execution.");
-                        // If it's a miss, we simply proceed to run the recipe normally.
-                    }
-                    Err(e) => {
-                        debug!("Cache check error for recipe {}: {}. Proceeding with execution.", recipe_fqn, e);
-                        // On cache error, proceed with execution
-                    }
-                }
-            }
-
-            // If not cached (i.e., CacheResult::Miss was matched and fell through) or cache is disabled, run the recipe.
-            let permit = match execution_permits.acquire_owned().await {
-                Ok(permit) => permit,
-                Err(_) => {
-                    run_status.status = Status::Error;
-                    run_status.output = "Semaphore closed".to_string();
-                    return;
-                }
-            };
-            run_status.status = Status::Running;
+        Err(e) => {
+            run_status.status = Status::Error;
+            run_status.output = e;
             if let Some(pb) = progress_bar.as_ref() {
-                pb.set_message(format!("Baking recipe {recipe_fqn}... (running)"));
+                pb.finish_with_message(format!(
+                    "Baking recipe {}... {}",
+                    recipe_fqn,
+                    console::style("✗").red()
+                ));
             }
-            let run_result = commands.run(
-                &recipe_to_run,
-                project.get_recipe_log_path(&recipe_fqn),
-                &project.config
-            ).await.and_then(|result| {
-                if result.exit_code == 0 {
-                    Ok(result)
-                } else {
-                    Err(format!("Recipe {} failed with exit code {}", recipe_fqn, result.exit_code))
-                }
-            });
-            // Released before the cache upload so the slot goes to the next runnable recipe.
-            drop(permit);
-            match run_result {
-                Ok(result) => {
-                    run_status.status = Status::Done;
-                    if recipe_to_run.cache.is_some() { // Try to cache if successful run
-                        // Get the action key (hash) for this recipe
-                        let action_key = recipe_hashes
-                            .get(&recipe_fqn)
-                            .expect("Recipe hash should have been computed");
-
-                        // Collect output paths from recipe cache configuration
-                        let output_paths: Vec<PathBuf> = if let Some(ref cache_config) = recipe_to_run.cache {
-                            cache_config
-                                .outputs
-                                .iter()
-                                .map(|output| {
-                                    // Resolve output path relative to cookbook directory
-                                    let base_dir = recipe_to_run
-                                        .config_path
-                                        .parent()
-                                        .unwrap_or_else(|| std::path::Path::new("."));
-                                    base_dir.join(output)
-                                })
-                                .collect()
-                        } else {
-                            vec![]
-                        };
-
-                        if let Err(e) = cache.put(action_key, &recipe_fqn, &output_paths, &result.stdout, &result.stderr, result.exit_code).await {
-                            let err_msg = format!("Cache store error for {recipe_fqn}: {e}");
-                            if let Some(pb) = progress_bar.as_ref() { pb.println(&err_msg); } else { println!("{err_msg}"); }
-                        }
-                    }
-                    if let Some(pb) = progress_bar.as_ref() {
-                        pb.finish_with_message(format!(
-                            "Baking recipe {}... {}",
-                            recipe_fqn,
-                            console::style("✓").green()
-                        ));
-                    }
-                }
-                Err(e) => {
-                    run_status.status = Status::Error;
-                    run_status.output = e; // e is already a String, no need to clone
-                    if let Some(pb) = progress_bar.as_ref() {
-                        pb.finish_with_message(format!(
-                            "Baking recipe {}... {}",
-                            recipe_fqn,
-                            console::style("✗").red()
-                        ));
-                    }
-                }
-            }
-        } => {}
+        }
     }
     run_status
 }
@@ -705,10 +940,12 @@ pub struct CommandExit {
 /// * `recipe` - The `Recipe` to run.
 /// * `log_file_path` - The `PathBuf` where the recipe's output log should be stored.
 /// * `config` - The `ToolConfig` containing settings like verbosity and environment cleaning.
+/// * `cpus` - The recipe's CPU grant, which the command sees as `BAKE_CPUS`.
 pub fn spawn_recipe(
     recipe: &Recipe,
     log_file_path: PathBuf,
     config: &ToolConfig,
+    cpus: u32,
 ) -> Result<RunningCommand, String> {
     debug!("Running recipe: {}", recipe.full_name());
     let env_values: Vec<(String, String)> = recipe
@@ -723,6 +960,8 @@ pub fn spawn_recipe(
     } else {
         &mut cmd
     };
+    // Set last, so it replaces an inherited value and one the recipe lists in its environment.
+    run_cmd.env(BAKE_CPUS_ENV, cpus.to_string());
     let stdin = if std::io::stdin().is_terminal() {
         Stdio::null()
     } else {
@@ -730,13 +969,13 @@ pub fn spawn_recipe(
     };
 
     debug!("Spawning command for recipe: {}", recipe.full_name());
-    let started = Instant::now();
     if config.verbose {
         println_recipe(
             "============== Started baking recipe ==============",
             &recipe.full_name(),
         )
     }
+    let started = Instant::now();
     let child = run_cmd
         .current_dir(recipe.config_path.parent().ok_or_else(|| {
             format!(
@@ -841,12 +1080,14 @@ fn reap(pid: libc::pid_t) -> std::io::Result<CommandExit> {
 /// * `recipe` - The `Recipe` to run.
 /// * `log_file_path` - The `PathBuf` where the recipe's output log should be stored.
 /// * `config` - The `ToolConfig` containing settings like verbosity and environment cleaning.
+/// * `cpus` - The recipe's CPU grant, which the command sees as `BAKE_CPUS`.
 pub async fn run_recipe(
     recipe: &Recipe,
     log_file_path: PathBuf,
     config: &ToolConfig,
+    cpus: u32,
 ) -> Result<RecipeRunResult, String> {
-    let running = spawn_recipe(recipe, log_file_path, config)?;
+    let running = spawn_recipe(recipe, log_file_path, config, cpus)?;
     wait_recipe(recipe, running, config).await
 }
 
@@ -1036,13 +1277,32 @@ mod tests {
         }
     }
 
+    #[test_case::test_case(&[], None ; "no grant above 1")]
+    #[test_case::test_case(
+        &[("app:test", 2, Some(1.96)), ("app:build", 12, None)],
+        Some("CPU grants:\n  app:build   granted 12   used unknown\n  app:test    granted 2   used 2.0\n")
+        ; "used or unknown, by recipe name"
+    )]
+    fn test_cpu_grants_table(rows: &[(&str, u32, Option<f64>)], expected: Option<&str>) {
+        let cpu_grants = rows
+            .iter()
+            .map(|&(recipe, granted, used)| (recipe.to_owned(), (granted, used)))
+            .collect();
+        assert_eq!(cpu_grants_table(&cpu_grants).as_deref(), expected);
+    }
+
+    /// A command registry whose end reports nobody reads.
+    fn commands() -> Arc<Commands> {
+        Arc::new(Commands::new(mpsc::unbounded_channel().0))
+    }
+
     /// Runs `run` as a recipe through `commands`, in a task of `tasks`.
     fn start(commands: &Arc<Commands>, tasks: &mut JoinSet<RunStatus>, dir: &TempDir, run: &str) {
         let (commands, recipe) = (commands.clone(), recipe(dir, run));
         let log_file_path = dir.path().join("cmd.log");
         tasks.spawn(async move {
             let _ = commands
-                .run(&recipe, log_file_path, &ToolConfig::default())
+                .run(&recipe, log_file_path, &ToolConfig::default(), 1)
                 .await;
             RunStatus::default()
         });
@@ -1082,7 +1342,7 @@ mod tests {
     #[tokio::test]
     async fn test_no_command_starts_once_the_run_is_cancelled() {
         let dir = TempDir::new().unwrap();
-        let commands = Arc::new(Commands::new());
+        let commands = commands();
         commands.stop_starting();
 
         let result = commands
@@ -1090,6 +1350,7 @@ mod tests {
                 &recipe(&dir, "touch started"),
                 dir.path().join("cmd.log"),
                 &ToolConfig::default(),
+                1,
             )
             .await;
 
@@ -1100,7 +1361,7 @@ mod tests {
     #[tokio::test]
     async fn test_cancel_returns_only_once_the_killed_command_is_reaped() {
         let dir = TempDir::new().unwrap();
-        let commands = Arc::new(Commands::new());
+        let commands = commands();
         let mut tasks = JoinSet::new();
         // Ignores SIGTERM, so it is killed when the grace period ends. The pid is written
         // once the trap is set, so the cancel cannot come first.
@@ -1125,7 +1386,7 @@ mod tests {
     #[tokio::test]
     async fn test_cancel_returns_only_once_a_child_outliving_its_command_is_gone() {
         let dir = TempDir::new().unwrap();
-        let commands = Arc::new(Commands::new());
+        let commands = commands();
         let mut tasks = JoinSet::new();
         // The command exits on SIGTERM; its child, in the same group, ignores it and is
         // killed when the grace period ends.
@@ -1148,7 +1409,7 @@ mod tests {
     #[tokio::test]
     async fn test_cancel_stops_commands_after_a_task_panicked_holding_the_registry() {
         let dir = TempDir::new().unwrap();
-        let commands = Arc::new(Commands::new());
+        let commands = commands();
         let mut tasks = JoinSet::new();
         start(
             &commands,
@@ -1180,13 +1441,13 @@ mod tests {
             .spawn()
             .unwrap();
         let pgid = zombie.id() as libc::pid_t;
-        let commands = Arc::new(Commands::new());
+        let commands = commands();
         commands.lock().groups.insert(pgid);
 
         let started = Instant::now();
         let cancelled = tokio::time::timeout(
             Duration::from_secs(15),
-            cancel_level(&commands, &mut JoinSet::new()),
+            cancel_level(&commands, &mut JoinSet::<()>::new()),
         )
         .await;
         let elapsed = started.elapsed();
@@ -1205,12 +1466,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_cancel_waits_for_every_exit_report() {
-        let commands = Arc::new(Commands::new());
+        let commands = commands();
         // A command whose process is gone but whose exit has not been reported yet. The id
         // is never signalled: it is not in `groups`.
         let pid = libc::pid_t::MAX;
         commands.lock().unreported.insert(pid);
-        let mut tasks = JoinSet::new();
+        let mut tasks = JoinSet::<()>::new();
         let cancel = cancel_level(&commands, &mut tasks);
         tokio::pin!(cancel);
 
@@ -1231,7 +1492,7 @@ mod tests {
     #[tokio::test]
     async fn test_an_aborted_recipe_task_unregisters_its_group_but_not_its_unreported_exit() {
         let dir = TempDir::new().unwrap();
-        let commands = Arc::new(Commands::new());
+        let commands = commands();
         let mut tasks = JoinSet::new();
         start(
             &commands,

@@ -12,10 +12,8 @@ use std::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::process::CommandExt,
     },
-    path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     ptr::null_mut,
-    sync::mpsc,
     time::{Duration, Instant},
 };
 
@@ -23,8 +21,14 @@ use bake::{
     baker,
     project::{Recipe, config::ToolConfig},
 };
+use common::{
+    Leftovers, bake_recipe, gone, output_within, pid_in, pids, printed, project,
+    project_with_cookbook, start_bake,
+};
 use tempfile::TempDir;
 use test_case::test_case;
+
+mod common;
 
 /// A recipe `app:cmd` running `run`, whose cookbook lives in `dir`.
 fn recipe(dir: &TempDir, run: &str) -> Recipe {
@@ -44,8 +48,13 @@ async fn test_command_and_its_child_share_their_own_process_group() {
     // The inner `sh` is a child of the command; `true` keeps the outer shell
     // from exec'ing it in place.
     let recipe = recipe(&dir, "ps -o pgid= -p $$; sh -c 'ps -o pgid= -p $$'; true");
-    let running =
-        baker::spawn_recipe(&recipe, dir.path().join("cmd.log"), &ToolConfig::default()).unwrap();
+    let running = baker::spawn_recipe(
+        &recipe,
+        dir.path().join("cmd.log"),
+        &ToolConfig::default(),
+        1,
+    )
+    .unwrap();
     let pid = running.pid;
     running.exit.await.unwrap().unwrap();
     let (stdout, _) = running.output.await.unwrap().unwrap();
@@ -63,9 +72,14 @@ async fn test_command_and_its_child_share_their_own_process_group() {
 async fn test_failed_command_keeps_exit_code_cpu_time_and_output() {
     let dir = TempDir::new().unwrap();
     let recipe = recipe(&dir, "echo out; echo err >&2; exit 3");
-    let result = baker::run_recipe(&recipe, dir.path().join("cmd.log"), &ToolConfig::default())
-        .await
-        .unwrap();
+    let result = baker::run_recipe(
+        &recipe,
+        dir.path().join("cmd.log"),
+        &ToolConfig::default(),
+        1,
+    )
+    .await
+    .unwrap();
 
     assert_eq!(result.exit_code, 3);
     assert!(result.cpu_time > Duration::ZERO, "no CPU time reported");
@@ -82,9 +96,14 @@ async fn test_cpu_time_includes_waited_for_children() {
         &dir,
         "yes > /dev/null & p=$!; sleep 1; kill $p; wait $p || true",
     );
-    let result = baker::run_recipe(&recipe, dir.path().join("cmd.log"), &ToolConfig::default())
-        .await
-        .unwrap();
+    let result = baker::run_recipe(
+        &recipe,
+        dir.path().join("cmd.log"),
+        &ToolConfig::default(),
+        1,
+    )
+    .await
+    .unwrap();
 
     assert_eq!(result.exit_code, 0);
     let cpu = result.cpu_time.as_secs_f64();
@@ -100,8 +119,13 @@ async fn test_exit_is_reported_before_output_is_drained() {
     // A detached descendant keeps stdout and stderr open for 5 s after the
     // command itself has exited.
     let recipe = recipe(&dir, "(sleep 5 &); exit 0");
-    let running =
-        baker::spawn_recipe(&recipe, dir.path().join("cmd.log"), &ToolConfig::default()).unwrap();
+    let running = baker::spawn_recipe(
+        &recipe,
+        dir.path().join("cmd.log"),
+        &ToolConfig::default(),
+        1,
+    )
+    .unwrap();
 
     let exit = tokio::time::timeout(Duration::from_secs(1), running.exit).await;
     let draining = !running.output.is_finished();
@@ -127,32 +151,16 @@ async fn test_exit_is_reported_before_output_is_drained() {
 async fn test_command_killed_by_a_signal_has_exit_code_minus_one() {
     let dir = TempDir::new().unwrap();
     let recipe = recipe(&dir, "kill -9 $$");
-    let result = baker::run_recipe(&recipe, dir.path().join("cmd.log"), &ToolConfig::default())
-        .await
-        .unwrap();
+    let result = baker::run_recipe(
+        &recipe,
+        dir.path().join("cmd.log"),
+        &ToolConfig::default(),
+        1,
+    )
+    .await
+    .unwrap();
 
     assert_eq!(result.exit_code, -1);
-}
-
-/// A project whose cookbook `app` has `recipes`, each a `(name, run)` pair, and
-/// whose bake config also has the `config` lines, such as `fastFail: true`.
-fn project(config: &[&str], recipes: &[(&str, &str)]) -> TempDir {
-    let dir = TempDir::new().unwrap();
-    std::fs::create_dir(dir.path().join("app")).unwrap();
-    let mut bake_yml = "name: lifecycle\nconfig:\n  update:\n    enabled: false\n".to_owned();
-    for line in config {
-        bake_yml += &format!("  {line}\n");
-    }
-    std::fs::write(dir.path().join("bake.yml"), bake_yml).unwrap();
-    let mut cookbook = "name: app\nrecipes:\n".to_owned();
-    for (name, run) in recipes {
-        cookbook += &format!("  {name}:\n    run: |\n");
-        for line in run.lines() {
-            cookbook += &format!("      {line}\n");
-        }
-    }
-    std::fs::write(dir.path().join("app/cookbook.yml"), cookbook).unwrap();
-    dir
 }
 
 /// A project whose cookbook `app` has one recipe, `name`, running `run`.
@@ -163,55 +171,6 @@ fn project_with_recipe(name: &str, run: &str) -> TempDir {
 /// A project whose recipe `app:ask` reads one line from standard input and prints it.
 fn ask_project() -> TempDir {
     project_with_recipe("ask", "read x; echo $x")
-}
-
-/// The `bake` binary baking `target` in `project` with `stdin` as its standard input.
-fn bake_recipe(project: &Path, target: &str, stdin: Stdio) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_bake"));
-    cmd.args(["-p", project.to_str().unwrap(), target])
-        .stdin(stdin)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    // On macOS std creates a pipe and only then marks it close-on-exec, so bake can inherit
-    // a pipe another test is setting up at that moment and hold it open while it runs, which
-    // delays the end of that test's output. Bake needs no descriptor above standard error.
-    // SAFETY: sysconf has no preconditions.
-    let open_max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) } as libc::c_int;
-    // SAFETY: close is async-signal-safe and allocates nothing.
-    unsafe {
-        cmd.pre_exec(move || {
-            for fd in 3..open_max {
-                libc::close(fd);
-            }
-            Ok(())
-        });
-    }
-    cmd
-}
-
-/// Everything bake printed, stdout first.
-fn printed(output: &Output) -> String {
-    format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    )
-}
-
-/// Waits for `child` to exit and collects its output, killing it and failing
-/// the test if it is still running after `timeout`.
-fn output_within(child: Child, timeout: Duration) -> Output {
-    let pid = child.id() as libc::pid_t;
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || tx.send(child.wait_with_output()));
-    match rx.recv_timeout(timeout) {
-        Ok(output) => output.unwrap(),
-        Err(_) => {
-            // SAFETY: kill has no memory-safety preconditions.
-            unsafe { libc::kill(pid, libc::SIGKILL) };
-            panic!("bake did not finish within {timeout:?}");
-        }
-    }
 }
 
 /// Runs `cmd` to completion, killing it and failing the test if it is still
@@ -319,11 +278,6 @@ fn test_scheduler_reports_a_signal_killed_command_with_exit_code_minus_one() {
 //     user. Bake warns about the group once grace + grace (10 s) have passed
 //     and exits non-zero.
 
-/// Starts the `bake` binary on `target` in `project` without waiting for it.
-fn start_bake(project: &Path, target: &str) -> Child {
-    bake_recipe(project, target, Stdio::null()).spawn().unwrap()
-}
-
 /// Sends `signal` to bake's own process only, never to its process group.
 fn signal(bake: &Child, signal: libc::c_int) {
     // SAFETY: kill has no memory-safety preconditions.
@@ -331,82 +285,11 @@ fn signal(bake: &Child, signal: libc::c_int) {
     assert_eq!(rc, 0, "kill: {}", std::io::Error::last_os_error());
 }
 
-/// The pids written, one per line, to `file` in the cookbook directory of `project`.
-fn pids(project: &Path, file: &str) -> Vec<libc::pid_t> {
-    pids_at(&project.join("app").join(file))
-}
-
-fn pids_at(path: &Path) -> Vec<libc::pid_t> {
-    // `echo` writes a pid and its newline at once, so a line is never partial.
-    std::fs::read_to_string(path)
-        .unwrap_or_default()
-        .lines()
-        .map(|line| line.parse().unwrap())
-        .collect()
-}
-
-/// The first pid a recipe command writes to `file`, waiting up to 10 s for it.
-fn pid_in(project: &Path, file: &str) -> libc::pid_t {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Some(&pid) = pids(project, file).first() {
-            return pid;
-        }
-        assert!(Instant::now() < deadline, "{file} not written within 10 s");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-/// Whether no process has id `pid`, not even an unreaped zombie. Bake exits
-/// only once every process in a cancelled command's group has been reaped, so
-/// this needs no settling time.
-fn gone(pid: libc::pid_t) -> bool {
-    // SAFETY: signal 0 sends nothing; kill only checks that `pid` exists.
-    let exists = unsafe { libc::kill(pid, 0) } == 0;
-    !exists && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-}
-
 /// Sleeps until half a second before the 5 s grace period after `signalled`
 /// ends, when a process that ignores SIGTERM must still be running.
 fn sleep_until_just_before_the_grace_period_ends(signalled: Instant) {
     let just_before = signalled + Duration::from_millis(4500);
     std::thread::sleep(just_before.saturating_duration_since(Instant::now()));
-}
-
-/// When a test fails, kills bake and every process, and process group, whose
-/// id a recipe command wrote to one of `pid_files`, so none outlives the test.
-struct Leftovers {
-    bake: libc::pid_t,
-    pid_files: Vec<PathBuf>,
-}
-
-impl Leftovers {
-    fn new(bake: &Child, project: &Path, pid_files: &[&str]) -> Self {
-        Leftovers {
-            bake: bake.id() as libc::pid_t,
-            pid_files: pid_files
-                .iter()
-                .map(|file| project.join("app").join(file))
-                .collect(),
-        }
-    }
-}
-
-impl Drop for Leftovers {
-    fn drop(&mut self) {
-        if !std::thread::panicking() {
-            return;
-        }
-        // SAFETY: kill and killpg have no memory-safety preconditions.
-        unsafe { libc::kill(self.bake, libc::SIGKILL) };
-        for pid in self.pid_files.iter().flat_map(|path| pids_at(path)) {
-            // SAFETY: as above.
-            unsafe {
-                libc::killpg(pid, libc::SIGKILL);
-                libc::kill(pid, libc::SIGKILL);
-            }
-        }
-    }
 }
 
 /// Run by a recipe: start `sleep 60` in the background, in the command's own
@@ -640,6 +523,59 @@ fn test_fast_fail_on_a_panicked_recipe_task_stops_its_sibling_when_output_is_clo
     let output = output_within(bake, Duration::from_secs(20));
 
     assert_eq!(output.status.code(), Some(1));
+    assert!(gone(shell), "serve outlived bake");
+    assert!(gone(child), "serve's background child outlived bake");
+}
+
+#[test]
+fn test_a_cached_recipe_restored_once_output_is_closed_leaves_its_sibling_stoppable() {
+    // In verbose mode bake reports each cached recipe once it is restored, which fails
+    // once bake's standard output is closed.
+    let project = project_with_cookbook(
+        &["verbose: true", "maxParallel: 2", "reservedThreads: 0"],
+        &format!(
+            "  cached:\n    cache: {{outputs: [out.txt]}}\n    run: echo data > out.txt\n  \
+             serve:\n    run: |\n{}",
+            SHELL_WITH_BACKGROUND_CHILD
+                .lines()
+                .map(|line| format!("      {line}\n"))
+                .collect::<String>()
+        ),
+    );
+    let stored = output_within_10s(bake_recipe(project.path(), "app:cached", Stdio::null()));
+    assert!(stored.status.success(), "{}", printed(&stored));
+    // A FIFO in place of the output holds the restore until the test reads it.
+    let out = project.path().join("app/out.txt");
+    std::fs::remove_file(&out).unwrap();
+    let fifo = std::ffi::CString::new(out.to_str().unwrap()).unwrap();
+    // SAFETY: `fifo` is a valid NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+
+    let mut bake = start_bake(project.path(), "app:");
+    let _leftovers = Leftovers::new(&bake, project.path(), &["shell.pid", "child.pid"]);
+    let shell = pid_in(project.path(), "shell.pid");
+    let child = pid_in(project.path(), "child.pid");
+    drop(bake.stdout.take());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(std::fs::read(out)));
+    let restored = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the cached output was not restored within 10 s");
+    assert_eq!(restored.unwrap(), b"data\n");
+    std::thread::sleep(Duration::from_secs(1));
+    let early_exit = bake.try_wait().unwrap();
+    assert!(
+        early_exit.is_none(),
+        "bake exited with {early_exit:?} once the cached recipe was restored"
+    );
+
+    signal(&bake, libc::SIGINT);
+    let output = output_within(bake, Duration::from_secs(20));
+
+    let text = printed(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    // The report that could not be written changes nothing else about the run.
+    assert!(!text.contains("panicked"), "{text}");
     assert!(gone(shell), "serve outlived bake");
     assert!(gone(child), "serve's background child outlived bake");
 }

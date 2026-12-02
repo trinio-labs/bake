@@ -4,11 +4,24 @@
 
 Every change below alters how recipe commands behave for every user, whatever the project's configuration.
 
+### Added
+
+- **CPU requests** - A recipe can declare `cpus`, either a number or a range such as `{min: 2, max: 8}`, and its command then starts with a grant of that many cores, which it receives in `BAKE_CPUS`. Requests are sized against the process's capacity, which is the effective `maxParallel` or a lower `BAKE_CPUS` that bake itself inherited, and a floor above that capacity is lowered to fit (with `verbose` on, bake prints each lowered floor). `BAKE_CPUS` is left out of cache keys, so a different grant does not change a recipe's cache entry.
+- **Cores-used summary** - After a run that succeeds or fails, bake lists each recipe whose command was granted more than one core, with its grant and the average cores it used: the CPU time of the command and of the processes it waited for, divided by the wall time from its start to its exit. The figure reads `unknown` when the operating system does not report the CPU time. A run with no such recipe prints nothing, and a cancelled run prints no summary.
+
 ### Changed
 
 - **Cancelling stops running recipe commands** - Ctrl-C, a SIGTERM to bake (as `kill <pid>` sends) and a recipe failure with `fastFail` on now stop every running recipe command together with every process left in its process group. Bake sends each group SIGTERM, sends SIGKILL 5 seconds later to any group that still has a process (even when the command itself has already exited), and waits for the commands to end before it exits non-zero. If processes bake may not signal are still left in a group 5 seconds after that, bake prints a warning naming the group and exits. Recipes that have not started by then never start. In v2.4.0 a SIGTERM or a fast-fail left commands running. A process that moves itself out of the command's process group, such as a daemon, is not stopped.
 - **Recipe commands run in their own process group** - Each recipe command, and the processes it starts, now runs in a process group of its own rather than in bake's, so a Ctrl-C at the terminal reaches only bake, which then stops the commands as described above.
 - **Standard input of recipe commands** - A recipe command reads an empty standard input when bake's own standard input is a terminal, so a command can no longer stop on a terminal read, and inherits bake's standard input otherwise, so input piped into bake still reaches it.
+- **`maxParallel` bounds cores, not commands** - `maxParallel` and `-j` now bound the total cores granted to running commands rather than the number of commands, which is unchanged for recipes that declare no `cpus` since each of them is granted one core.
+- **Nested bake runs stay within their grant** - A bake started with `BAKE_CPUS` set, for example by a recipe, keeps the cores it grants within that value, and refuses to run when the value is not a positive whole number.
+- **Fast-fail acts on the exit** - With `fastFail` on, bake stops the other commands as soon as a failing command exits, even while a process it started keeps its output open.
+- **Cancelled siblings are not listed as results** - Recipes stopped because the run was cancelled or fast-failed are no longer listed with a "Cancelled by ..." result.
+
+### Fixed
+
+- **`reservedThreads` can no longer stop a run** - The effective `maxParallel` is now at least 1 whatever `reservedThreads` is, so a run that previously hung with an effective value of 0 now runs.
 
 ## v2.4.0 - 2026-11-24
 

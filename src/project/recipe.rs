@@ -74,6 +74,11 @@ pub struct Recipe {
     #[serde(default)]
     pub environment: Vec<String>,
 
+    /// CPU request, kept as the raw YAML value so a malformed request fails only
+    /// runs whose execution plan includes this recipe. Parse with [`CpuRequest::parse`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<serde_yaml::Value>,
+
     pub dependencies: Option<Vec<String>>,
     #[serde(default)]
     pub run: String,
@@ -87,6 +92,111 @@ pub struct Recipe {
 
     #[serde(skip)]
     pub run_status: RunStatus,
+}
+
+/// Environment variable bake sets to a recipe's CPU grant. It never enters a cache key.
+pub const BAKE_CPUS_ENV: &str = "BAKE_CPUS";
+
+/// A recipe's CPU request: the CPUs it needs to start (`floor`) and the most it can use
+/// (`ceiling`). `ceiling` is `None` when the recipe declared only `min`, leaving the
+/// ceiling to be supplied by [`CpuRequest::with_ceiling`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpuRequest {
+    pub floor: usize,
+    pub ceiling: Option<usize>,
+}
+
+impl CpuRequest {
+    /// Parses a recipe's raw `cpus` value.
+    ///
+    /// Accepted: absent or null (1..1), an integer `n >= 1` (n..n), or a map with keys
+    /// `min` and/or `max`, each an integer >= 1, with `min <= max` when both are given.
+    /// The error names the offending value.
+    pub fn parse(raw: Option<&serde_yaml::Value>) -> Result<Self, String> {
+        use serde_yaml::Value;
+        match raw {
+            None | Some(Value::Null) => Ok(Self {
+                floor: 1,
+                ceiling: Some(1),
+            }),
+            Some(value @ Value::Number(_)) => {
+                let n = positive_int(value).ok_or_else(|| {
+                    format!("{} is not a whole number of at least 1", render(value))
+                })?;
+                Ok(Self {
+                    floor: n,
+                    ceiling: Some(n),
+                })
+            }
+            Some(Value::Mapping(map)) if !map.is_empty() => {
+                let (mut min, mut max) = (None, None);
+                for (key, value) in map {
+                    let slot = match key.as_str() {
+                        Some("min") => &mut min,
+                        Some("max") => &mut max,
+                        _ => {
+                            return Err(format!(
+                                "unknown key {} (expected min and/or max)",
+                                render(key)
+                            ));
+                        }
+                    };
+                    *slot = Some(positive_int(value).ok_or_else(|| {
+                        format!(
+                            "{} {} is not a whole number of at least 1",
+                            render(key),
+                            render(value)
+                        )
+                    })?);
+                }
+                if let (Some(min), Some(max)) = (min, max)
+                    && min > max
+                {
+                    return Err(format!("min {min} is above max {max}"));
+                }
+                Ok(Self {
+                    floor: min.unwrap_or(1),
+                    ceiling: max,
+                })
+            }
+            Some(value) => Err(format!(
+                "{} must be a whole number of at least 1 or a map with min and/or max",
+                render(value)
+            )),
+        }
+    }
+
+    /// Supplies `cap` as the ceiling when the recipe left it out. The floor is not
+    /// lowered, so it may exceed the ceiling until [`CpuRequest::clamped`] is applied.
+    pub fn with_ceiling(self, cap: usize) -> Self {
+        Self {
+            ceiling: Some(self.ceiling.unwrap_or(cap)),
+            ..self
+        }
+    }
+
+    /// Lowers the floor and any declared ceiling to at most `cap`.
+    pub fn clamped(self, cap: usize) -> Self {
+        Self {
+            floor: self.floor.min(cap),
+            ceiling: self.ceiling.map(|c| c.min(cap)),
+        }
+    }
+}
+
+/// Returns the value as a `usize` when it is a YAML integer of at least 1.
+fn positive_int(value: &serde_yaml::Value) -> Option<usize> {
+    value
+        .as_u64()
+        .filter(|n| *n >= 1)
+        .and_then(|n| usize::try_from(n).ok())
+}
+
+/// Renders a YAML value on one line for error messages.
+fn render(value: &serde_yaml::Value) -> String {
+    serde_yaml::to_string(value)
+        .map(|s| s.trim().replace('\n', " "))
+        .unwrap_or_else(|_| format!("{value:?}"))
 }
 
 #[derive(Serialize, Debug)]
@@ -127,10 +237,12 @@ impl Recipe {
             }
         }
 
-        // Add environment variables
+        // Add environment variables. BAKE_CPUS carries the run's CPU grant, which must
+        // not change the cache key.
         let environment = self
             .environment
             .iter()
+            .filter(|env| env.as_str() != BAKE_CPUS_ENV)
             .map(|env| (env.clone(), std::env::var(env).unwrap_or_default()))
             .collect::<BTreeMap<String, String>>();
 
@@ -403,6 +515,7 @@ mod tests {
             template: None,
             parameters: std::collections::BTreeMap::new(),
             run_status: RunStatus::default(),
+            cpus: None,
         };
         // SAFETY: Test code - environment variable used only in this test
         unsafe { std::env::set_var("FOO", "bar") };
@@ -499,6 +612,7 @@ inputs:
             template: None,
             parameters: std::collections::BTreeMap::new(),
             run_status: RunStatus::default(),
+            cpus: None,
         };
 
         // This should not panic and should find the files
@@ -541,6 +655,7 @@ inputs:
             template: None,
             parameters: std::collections::BTreeMap::new(),
             run_status: RunStatus::default(),
+            cpus: None,
         };
 
         // This should not panic and should find the files including the complex path
@@ -596,6 +711,7 @@ run: echo "test"
             template: None,
             parameters: std::collections::BTreeMap::new(),
             run_status: RunStatus::default(),
+            cpus: None,
         };
 
         let hash1 = recipe1.get_self_hash().unwrap();
@@ -607,6 +723,115 @@ run: echo "test"
         assert_ne!(
             hash1, hash2,
             "Different tags should produce different hashes"
+        );
+    }
+
+    fn parse_cpus(yaml: &str) -> Result<CpuRequest, String> {
+        let raw: Option<serde_yaml::Value> = serde_yaml::from_str(yaml).unwrap();
+        CpuRequest::parse(raw.as_ref())
+    }
+
+    #[test_case::test_case("~", 1, Some(1); "absent")]
+    #[test_case::test_case("4", 4, Some(4); "plain number")]
+    #[test_case::test_case("{min: 2, max: 6}", 2, Some(6); "min and max")]
+    #[test_case::test_case("{min: 3, max: 3}", 3, Some(3); "min equal to max")]
+    #[test_case::test_case("{min: 2}", 2, None; "min only leaves ceiling open")]
+    #[test_case::test_case("{max: 6}", 1, Some(6); "max only floors at one")]
+    fn test_cpu_request_accepted(yaml: &str, floor: usize, ceiling: Option<usize>) {
+        assert_eq!(parse_cpus(yaml), Ok(CpuRequest { floor, ceiling }));
+    }
+
+    #[test]
+    fn test_cpu_request_missing_field_is_one() {
+        assert_eq!(
+            CpuRequest::parse(None),
+            Ok(CpuRequest {
+                floor: 1,
+                ceiling: Some(1)
+            })
+        );
+    }
+
+    #[test_case::test_case("0", "0"; "zero")]
+    #[test_case::test_case("-2", "-2"; "negative")]
+    #[test_case::test_case("4.0", "4.0"; "float")]
+    #[test_case::test_case("1.5", "1.5"; "fraction")]
+    #[test_case::test_case("'4'", "'4'"; "string")]
+    #[test_case::test_case("[1, 2]", "1"; "sequence")]
+    #[test_case::test_case("{}", "{}"; "empty map")]
+    #[test_case::test_case("{min: 0}", "min 0"; "zero min")]
+    #[test_case::test_case("{max: -1}", "max -1"; "negative max")]
+    #[test_case::test_case("{min: 2.5}", "min 2.5"; "float min")]
+    #[test_case::test_case("{min: 6, max: 4}", "min 6 is above max 4"; "min above max")]
+    #[test_case::test_case("{min: 2, cores: 4}", "cores"; "unknown key")]
+    fn test_cpu_request_refused(yaml: &str, named: &str) {
+        let err = parse_cpus(yaml).unwrap_err();
+        assert!(err.contains(named), "error {err:?} should name {named:?}");
+    }
+
+    #[test_case::test_case("{min: 2}", 8, 2, 8; "min only takes the cap")]
+    #[test_case::test_case("{min: 2, max: 6}", 8, 2, 6; "declared ceiling kept")]
+    fn test_cpu_request_with_ceiling(yaml: &str, cap: usize, floor: usize, ceiling: usize) {
+        assert_eq!(
+            parse_cpus(yaml).unwrap().with_ceiling(cap),
+            CpuRequest {
+                floor,
+                ceiling: Some(ceiling)
+            }
+        );
+    }
+
+    #[test_case::test_case("6", 4, 4, Some(4); "plain number lowered")]
+    #[test_case::test_case("{min: 2, max: 6}", 4, 2, Some(4); "ceiling lowered")]
+    #[test_case::test_case("{min: 2, max: 3}", 4, 2, Some(3); "below cap untouched")]
+    #[test_case::test_case("{min: 12}", 7, 7, None; "open ceiling stays open")]
+    fn test_cpu_request_clamped(yaml: &str, cap: usize, floor: usize, ceiling: Option<usize>) {
+        assert_eq!(
+            parse_cpus(yaml).unwrap().clamped(cap),
+            CpuRequest { floor, ceiling }
+        );
+    }
+
+    #[test]
+    fn test_bake_cpus_excluded_from_hash() {
+        let recipe = Recipe {
+            name: String::from("test"),
+            cookbook: String::from("test"),
+            config_path: PathBuf::from(config_path("/valid/foo/cookbook.yml")),
+            environment: vec!["BAKE_CPUS".to_owned()],
+            run: String::from("test"),
+            ..Default::default()
+        };
+
+        // SAFETY: Test code - no other test reads or writes BAKE_CPUS
+        unsafe { std::env::remove_var("BAKE_CPUS") };
+        let unset = recipe.get_self_hash().unwrap();
+        // SAFETY: as above
+        unsafe { std::env::set_var("BAKE_CPUS", "4") };
+        let set = recipe.get_self_hash().unwrap();
+        // SAFETY: as above
+        unsafe { std::env::remove_var("BAKE_CPUS") };
+
+        assert_eq!(unset, set);
+    }
+
+    #[test]
+    fn test_cpus_kept_raw_and_out_of_hash() {
+        let recipe: Recipe = serde_yaml::from_str("run: test\ncpus: {min: 6, max: 4}").unwrap();
+        assert!(recipe.cpus.is_some());
+
+        let base = Recipe {
+            config_path: PathBuf::from(config_path("/valid/foo/cookbook.yml")),
+            run: String::from("test"),
+            ..Default::default()
+        };
+        let with_cpus = Recipe {
+            cpus: Some(serde_yaml::Value::from(4)),
+            ..base.clone()
+        };
+        assert_eq!(
+            base.get_self_hash().unwrap(),
+            with_cpus.get_self_hash().unwrap()
         );
     }
 }

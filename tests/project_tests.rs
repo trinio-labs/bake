@@ -4,7 +4,7 @@ use indexmap::IndexMap;
 use tempfile::tempdir;
 use test_case::test_case;
 
-use bake::project::BakeProject;
+use bake::project::{BakeProject, CpuRequest};
 
 mod common;
 
@@ -246,4 +246,85 @@ content: |
     let project = result.unwrap();
     assert!(!project.template_registry.is_empty());
     assert!(project.template_registry.contains_key("test-template"));
+}
+
+/// Writes a project with one cookbook "cb" whose recipes are given as YAML, then
+/// builds the execution plan for `pattern`.
+fn plan_with_cookbook(
+    recipes_yaml: &str,
+    pattern: &str,
+) -> anyhow::Result<Vec<Vec<bake::project::Recipe>>> {
+    let temp_dir = tempdir().unwrap();
+    std::fs::write(
+        temp_dir.path().join("bake.yml"),
+        "name: cpus_test\ncookbooks:\n  - path: ./cb\n",
+    )
+    .unwrap();
+    std::fs::create_dir(temp_dir.path().join("cb")).unwrap();
+    std::fs::write(
+        temp_dir.path().join("cb").join("cookbook.yml"),
+        format!("name: cb\nrecipes:\n{recipes_yaml}"),
+    )
+    .unwrap();
+
+    let templates_dir = temp_dir.path().join(".bake").join("templates");
+    std::fs::create_dir_all(&templates_dir).unwrap();
+    std::fs::write(
+        templates_dir.join("heavy.yml"),
+        "name: heavy\ntemplate:\n  run: echo heavy\n  cpus: 2\n",
+    )
+    .unwrap();
+
+    let mut project = BakeProject::load(temp_dir.path(), None, IndexMap::new(), false)?;
+    let context = project.build_variable_context(&IndexMap::new());
+    project.get_recipes_for_execution(Some(pattern), false, &[], None, &context)
+}
+
+fn planned_cpus(plan: &[Vec<bake::project::Recipe>], name: &str) -> CpuRequest {
+    let recipe = plan.iter().flatten().find(|r| r.name == name).unwrap();
+    CpuRequest::parse(recipe.cpus.as_ref()).unwrap()
+}
+
+#[test_case("0", "0"; "zero")]
+#[test_case("-1", "-1"; "negative")]
+#[test_case("2.5", "2.5"; "non-integer")]
+#[test_case("{min: 6, max: 4}", "min 6 is above max 4"; "min above max")]
+#[test_case("{min: 2, cores: 4}", "cores"; "unknown key")]
+fn test_invalid_cpus_in_plan_is_refused(cpus: &str, value: &str) {
+    let recipes = format!("  test:\n    run: echo test\n    cpus: {cpus}\n");
+    let err = plan_with_cookbook(&recipes, "cb:test")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("'cb:test'"),
+        "error {err:?} should name recipe"
+    );
+    assert!(err.contains(value), "error {err:?} should name {value:?}");
+}
+
+#[test]
+fn test_invalid_cpus_outside_plan_does_not_stop_run() {
+    let recipes = "  docs:\n    run: echo docs\n    cpus: {min: 6, max: 4}\n  lint:\n    run: echo lint\n    cpus: 3\n";
+    let plan = plan_with_cookbook(recipes, "cb:lint").unwrap();
+    assert_eq!(plan.iter().flatten().count(), 1);
+    assert_eq!(
+        planned_cpus(&plan, "lint"),
+        CpuRequest {
+            floor: 3,
+            ceiling: Some(3)
+        }
+    );
+}
+
+#[test_case("  build:\n    template: heavy\n", 2; "template cpus used")]
+#[test_case("  build:\n    template: heavy\n    cpus: 5\n", 5; "recipe cpus overrides template")]
+fn test_template_recipe_cpus(recipes: &str, cpus: usize) {
+    let plan = plan_with_cookbook(recipes, "cb:build").unwrap();
+    assert_eq!(
+        planned_cpus(&plan, "build"),
+        CpuRequest {
+            floor: cpus,
+            ceiling: Some(cpus)
+        }
+    );
 }

@@ -100,6 +100,7 @@ impl TestProjectBuilder {
                         processed_variables: IndexMap::new(),
                         run: format!("echo Hello from recipe {recipe}"),
                         run_status: Default::default(),
+                        cpus: None,
                         config_path: config_path.clone(),
                         template: None,
                         parameters: std::collections::BTreeMap::new(),

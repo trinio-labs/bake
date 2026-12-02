@@ -598,6 +598,11 @@ impl BakeProject {
                     final_recipe.cache = task.original_recipe.cache.clone();
                 }
 
+                // Override CPU request if specified in recipe
+                if task.original_recipe.cpus.is_some() {
+                    final_recipe.cpus = task.original_recipe.cpus.clone();
+                }
+
                 // Override run command if specified in recipe (non-empty)
                 if !task.original_recipe.run.is_empty() {
                     final_recipe.run = task.original_recipe.run.clone();
@@ -618,7 +623,7 @@ impl BakeProject {
         Ok(())
     }
 
-    /// Validates that recipes have a run command defined.
+    /// Validates that recipes have a run command defined and a valid `cpus` request.
     /// If `filter_fqns` is provided, only validates those specific recipes.
     fn validate_recipes(&self, filter_fqns: Option<&HashSet<String>>) -> anyhow::Result<()> {
         for (cookbook_name, cookbook) in &self.cookbooks {
@@ -641,6 +646,15 @@ impl BakeProject {
                         "Recipe Validation: Recipe '{}:{}' has no run command defined. Either provide a 'run' field directly or use a 'template' that defines one.",
                         cookbook_name,
                         recipe_name
+                    );
+                }
+
+                if let Err(err) = CpuRequest::parse(recipe.cpus.as_ref()) {
+                    bail!(
+                        "Recipe Validation: Recipe '{}:{}' has an invalid cpus value: {}",
+                        cookbook_name,
+                        recipe_name,
+                        err
                     );
                 }
             }

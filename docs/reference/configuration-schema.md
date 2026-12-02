@@ -341,6 +341,7 @@ recipes:
       outputs: [string]        # Output file patterns
     dependencies: [string]     # Recipe dependencies
     environment: [string]      # Environment variables
+    cpus: integer | {min, max} # CPU request
     variables:                 # Recipe variables
       key: value
     template: string           # Template name
@@ -511,6 +512,18 @@ environment:
   - API_URL
 ```
 
+**`cpus`** (optional, integer or object, default: 1)
+- CPU request for the recipe; checked only for recipes in the run's execution plan
+- An integer `n` sets the floor and ceiling to `n`; `{min, max}` sets them separately
+- `min` alone takes the run's CPU limit as ceiling; `max` alone has a floor of 1
+- Values must be whole numbers of at least 1, with `min` no greater than `max`
+- `BAKE_CPUS` never enters the cache key, even when listed in `environment`
+
+```yaml
+cpus: 4
+cpus: {min: 2, max: 8}
+```
+
 **`variables`** (optional, object)
 - Recipe-specific variable definitions
 - Override cookbook and project variables
@@ -581,6 +594,7 @@ template:
     outputs: [string]
   dependencies: [string]
   environment: [string]
+  cpus: integer | {min, max}
   variables:
     key: value
 ```

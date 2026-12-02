@@ -333,6 +333,7 @@ recipes:
 - **`outputs`** - Glob patterns for output files (affects caching)
 - **`dependencies`** - List of recipes that must run first
 - **`environment`** - Environment variables to include
+- **`cpus`** - CPU request: an integer, or `{min, max}` for a floor and ceiling (default `1`). `BAKE_CPUS` never affects the cache key
 - **`variables`** - Recipe-specific variable definitions
 - **`overrides`** - Environment-specific variable overrides for this recipe
 - **`template`** - Use a recipe template instead of `run` command

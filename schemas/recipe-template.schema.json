@@ -71,6 +71,21 @@
             "type": "string"
           }
         },
+        "cpus": {
+          "description": "CPU request. An integer sets the floor and ceiling; an object sets a floor (min, default 1) and a ceiling (max, default: the run's CPU limit). Bake exports the grant as BAKE_CPUS, which never enters the cache key.",
+          "oneOf": [
+            { "type": "integer", "minimum": 1 },
+            {
+              "type": "object",
+              "properties": {
+                "min": { "type": "integer", "minimum": 1 },
+                "max": { "type": "integer", "minimum": 1 }
+              },
+              "minProperties": 1,
+              "additionalProperties": false
+            }
+          ]
+        },
         "dependencies": {
           "type": "array",
           "description": "List of recipes that must complete before this recipe can run",

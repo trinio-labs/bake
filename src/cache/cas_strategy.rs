@@ -622,111 +622,154 @@ impl Cache {
         ))
     }
 
-    /// Restore recipe outputs from cache (GET operation)
+    /// Restore recipe outputs from cache (GET operation): `lookup` followed by `restore`.
+    /// A failed restore is an `Err`.
     pub async fn get(&self, action_key: &str, recipe_name: &str) -> Result<CacheResult> {
-        // If cache is disabled, always return Miss
-        if self.disabled {
+        let Some(pending) = self.lookup(action_key, recipe_name).await else {
             return Ok(CacheResult::Miss);
+        };
+        let restored = self.restore(pending).await?;
+        Ok(CacheResult::Hit {
+            stdout: restored.stdout,
+            stderr: restored.stderr,
+            exit_code: restored.exit_code,
+        })
+    }
+
+    /// Decides hit or miss without restoring anything.
+    ///
+    /// Returns `Some(PendingHit)` when a result is recorded for `action_key` and every blob
+    /// `restore` will read (outputs not already on disk, plus captured stdout and stderr)
+    /// exists in the store. Returns `None` (a miss) when the cache is disabled, no result is
+    /// recorded, the recorded result cannot be read, or a blob is missing. Lookup has no
+    /// error result: every failure is logged and reported as a miss. A result found only
+    /// remotely is stored locally; otherwise lookup writes no file, reads no blob content
+    /// and takes no download permit.
+    pub async fn lookup(&self, action_key: &str, recipe_name: &str) -> Option<PendingHit> {
+        if self.disabled {
+            return None;
         }
 
-        debug!("CAS GET: Checking cache for recipe '{}'", recipe_name);
+        debug!("CAS LOOKUP: Checking cache for recipe '{}'", recipe_name);
 
-        // Phase 1: Get manifest - check local first, then remote
-        let action_result = match self.action_cache().get(action_key).await? {
-            Some(result) => result,
-            None => {
-                // Local miss - try remote blob store
-                debug!(
-                    "CAS GET: Local manifest miss for '{}', checking remote",
+        let action_result = self.find_action_result(action_key, recipe_name).await?;
+
+        // Every blob restore will read: absent outputs, then the captured streams.
+        let mut needed: Vec<BlobHash> = self
+            .outputs_to_restore(&action_result)
+            .map(|o| o.digest.clone())
+            .collect();
+        needed.push(action_result.stdout_digest.clone());
+        needed.push(action_result.stderr_digest.clone());
+
+        match self.blob_store().contains_many(&needed).await {
+            Ok(available) if available.iter().all(|&exists| exists) => {
+                debug!("CAS LOOKUP: Hit for '{}'", recipe_name);
+                Some(PendingHit {
+                    action_result,
+                    recipe_name: recipe_name.to_string(),
+                })
+            }
+            Ok(_) => {
+                warn!(
+                    "CAS LOOKUP: Partial miss - some blobs missing for '{}'",
                     recipe_name
                 );
+                None
+            }
+            Err(e) => {
+                warn!("Failed to check cached blobs for '{}': {}", recipe_name, e);
+                None
+            }
+        }
+    }
 
+    /// Outputs of `action_result` that are not already on disk. Uses a fast heuristic
+    /// (file exists with the recorded size, no hashing), which matters for large output
+    /// directories.
+    fn outputs_to_restore<'a>(
+        &'a self,
+        action_result: &'a ActionResult,
+    ) -> impl Iterator<Item = &'a OutputFile> {
+        action_result.outputs.iter().filter(|output| {
+            !Self::quick_verify_file(&self.project_root.join(&output.path), output.size)
+        })
+    }
+
+    /// Finds the recorded result for `action_key`, locally first and then in the remote
+    /// store, storing a remotely found one locally. Every failure is logged and returns `None`.
+    async fn find_action_result(
+        &self,
+        action_key: &str,
+        recipe_name: &str,
+    ) -> Option<ActionResult> {
+        let local = match self.action_cache().get(action_key).await {
+            Ok(local) => local,
+            Err(e) => {
+                warn!(
+                    "Failed to read cached manifest for '{}': {}",
+                    recipe_name, e
+                );
+                return None;
+            }
+        };
+        match local {
+            Some(result) => Some(result),
+            None => {
+                debug!(
+                    "CAS LOOKUP: Local manifest miss for '{}', checking remote",
+                    recipe_name
+                );
                 match self.blob_store().get_manifest(action_key).await {
                     Ok(Some(manifest_bytes)) => {
-                        // Parse manifest from remote
                         let json = String::from_utf8_lossy(&manifest_bytes);
                         match ActionResult::from_json(&json) {
                             Ok(result) => {
                                 debug!(
-                                    "CAS GET: Found manifest for '{}' in remote cache",
+                                    "CAS LOOKUP: Found manifest for '{}' in remote cache",
                                     recipe_name
                                 );
-                                // Store locally for future use
                                 if let Err(e) = self.action_cache().put(action_key, &result).await {
                                     warn!("Failed to cache manifest locally: {}", e);
                                 }
-                                result
+                                Some(result)
                             }
                             Err(e) => {
                                 warn!(
                                     "Failed to parse remote manifest for '{}': {}",
                                     recipe_name, e
                                 );
-                                return Ok(CacheResult::Miss);
+                                None
                             }
                         }
                     }
                     Ok(None) => {
-                        debug!("CAS GET: Miss - no manifest for '{}'", recipe_name);
-                        return Ok(CacheResult::Miss);
+                        debug!("CAS LOOKUP: Miss - no manifest for '{}'", recipe_name);
+                        None
                     }
                     Err(e) => {
                         warn!(
                             "Failed to check remote manifest for '{}': {}",
                             recipe_name, e
                         );
-                        return Ok(CacheResult::Miss);
+                        None
                     }
                 }
             }
-        };
-
-        // Phase 2: Quick check - do any outputs need restoration?
-        // Use a fast heuristic: file exists + size + mtime (no hash verification)
-        // This is much faster than hashing every file for large output directories
-        let needs_download: Vec<_> = action_result
-            .outputs
-            .iter()
-            .filter(|output| {
-                let full_path = self.project_root.join(&output.path);
-                !Self::quick_verify_file(&full_path, output.size)
-            })
-            .collect();
-
-        if needs_download.is_empty() {
-            debug!(
-                "CAS GET: Hit - all outputs already present for '{}' (quick check)",
-                recipe_name
-            );
-
-            let (stdout, stderr) = self.get_streams(&action_result).await?;
-
-            return Ok(CacheResult::Hit {
-                stdout,
-                stderr,
-                exit_code: action_result.exit_code,
-            });
         }
+    }
 
-        debug!(
-            "CAS GET: Need to restore {} outputs for '{}'",
-            needs_download.len(),
-            recipe_name
-        );
+    /// Restores a hit found by `lookup`: writes every output not already on disk (which
+    /// outputs those are is decided now, since files may change after lookup), then reads
+    /// the captured stdout and stderr. Any failure, such as a blob deleted since lookup, is
+    /// an `Err`; the caller treats it as a late miss and runs the command.
+    pub async fn restore(&self, pending: PendingHit) -> Result<RestoredHit> {
+        let PendingHit {
+            action_result,
+            recipe_name,
+        } = pending;
+        let needs_download: Vec<_> = self.outputs_to_restore(&action_result).collect();
 
-        // Phase 3: Batch check which blobs exist in cache
-        let needed_digests: Vec<_> = needs_download.iter().map(|o| o.digest.clone()).collect();
-        let available = self.blob_store().contains_many(&needed_digests).await?;
-
-        if available.iter().any(|&exists| !exists) {
-            warn!(
-                "CAS GET: Partial miss - some blobs missing for '{}'",
-                recipe_name
-            );
-            return Ok(CacheResult::Miss);
-        }
-
-        // Phase 4: Download blobs in parallel
         let download_sem = self.limits.download.clone();
         let download_tasks: Vec<_> = needs_download
             .iter()
@@ -773,16 +816,16 @@ impl Cache {
 
         futures_util::future::try_join_all(download_tasks).await?;
 
-        // Phase 5: Restore stdout/stderr
+        // Restore stdout/stderr
         let (stdout, stderr) = self.get_streams(&action_result).await?;
 
         debug!(
-            "CAS GET: Hit - restored {} outputs for '{}'",
+            "CAS RESTORE: Hit - restored {} outputs for '{}'",
             needs_download.len(),
             recipe_name
         );
 
-        Ok(CacheResult::Hit {
+        Ok(RestoredHit {
             stdout,
             stderr,
             exit_code: action_result.exit_code,
@@ -871,6 +914,22 @@ pub enum CacheResult {
         exit_code: i32,
     },
     Miss,
+}
+
+/// A hit found by `Cache::lookup` whose outputs and streams are not restored yet.
+/// Pass it to `Cache::restore` to restore them.
+#[derive(Debug)]
+pub struct PendingHit {
+    action_result: ActionResult,
+    recipe_name: String,
+}
+
+/// What `Cache::restore` hands back: the captured streams and exit code of the cached run.
+#[derive(Debug)]
+pub struct RestoredHit {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: i32,
 }
 
 /// Cache statistics
@@ -1148,5 +1207,295 @@ mod tests {
             }
             CacheResult::Miss => panic!("Expected cache hit"),
         }
+    }
+
+    /// What `CountingBlobStore::get_manifest` answers for every key.
+    enum RemoteManifest {
+        Absent,
+        Error,
+        Bytes(Bytes),
+    }
+
+    /// Local blob store that counts blob reads, answers remote manifest lookups with a
+    /// settable `RemoteManifest`, and can fail every blob existence check.
+    struct CountingBlobStore {
+        inner: LocalBlobStore,
+        gets: std::sync::atomic::AtomicUsize,
+        remote_manifest: std::sync::Mutex<RemoteManifest>,
+        fail_contains: std::sync::atomic::AtomicBool,
+    }
+
+    impl CountingBlobStore {
+        fn gets(&self) -> usize {
+            self.gets.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn set_remote_manifest(&self, manifest: RemoteManifest) {
+            *self.remote_manifest.lock().unwrap() = manifest;
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for CountingBlobStore {
+        async fn contains(&self, hash: &BlobHash) -> Result<bool> {
+            if self.fail_contains.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("blob store unreachable");
+            }
+            self.inner.contains(hash).await
+        }
+
+        async fn get(&self, hash: &BlobHash) -> Result<Bytes> {
+            self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.get(hash).await
+        }
+
+        async fn put(&self, content: Bytes) -> Result<BlobHash> {
+            self.inner.put(content).await
+        }
+
+        async fn delete(&self, hash: &BlobHash) -> Result<()> {
+            self.inner.delete(hash).await
+        }
+
+        async fn size(&self, hash: &BlobHash) -> Result<Option<u64>> {
+            self.inner.size(hash).await
+        }
+
+        async fn list(&self) -> Result<Vec<BlobHash>> {
+            self.inner.list().await
+        }
+
+        async fn get_manifest(&self, _key: &str) -> Result<Option<Bytes>> {
+            match &*self.remote_manifest.lock().unwrap() {
+                RemoteManifest::Absent => Ok(None),
+                RemoteManifest::Error => anyhow::bail!("remote manifest store unreachable"),
+                RemoteManifest::Bytes(bytes) => Ok(Some(bytes.clone())),
+            }
+        }
+    }
+
+    const KEY: &str = "key";
+    const RECIPE: &str = "test:recipe";
+    const OUTPUT: &[u8] = b"output content";
+
+    /// A cache over a counting store, with one output recorded under `KEY` (stdout "out",
+    /// stderr "err", exit code 7). The output file is still on disk and the store has no
+    /// remote manifest.
+    struct Fixture {
+        cache: Cache,
+        store: Arc<CountingBlobStore>,
+        output: PathBuf,
+        temp: TempDir,
+    }
+
+    impl Fixture {
+        async fn new() -> Self {
+            let temp = TempDir::new().unwrap();
+            let cache_root = temp.path().join("cache");
+            let project_root = temp.path().join("project");
+            fs::create_dir_all(&project_root).await.unwrap();
+            let inner = LocalBlobStore::new(cache_root.join("cas/blobs"));
+            inner.init().await.unwrap();
+            let store = Arc::new(CountingBlobStore {
+                inner,
+                gets: Default::default(),
+                remote_manifest: std::sync::Mutex::new(RemoteManifest::Absent),
+                fail_contains: Default::default(),
+            });
+            let cache = Cache::with_blob_store(
+                cache_root,
+                project_root.clone(),
+                CacheConfig::default(),
+                store.clone(),
+            )
+            .await
+            .unwrap();
+
+            let output = project_root.join("output.txt");
+            fs::write(&output, OUTPUT).await.unwrap();
+            cache
+                .put(KEY, RECIPE, std::slice::from_ref(&output), "out", "err", 7)
+                .await
+                .unwrap();
+
+            Self {
+                cache,
+                store,
+                output,
+                temp,
+            }
+        }
+
+        fn local_manifest(&self) -> PathBuf {
+            self.temp
+                .path()
+                .join(format!("cache/ac/{}.json", hex::encode(KEY)))
+        }
+
+        async fn delete_blob(&self, content: &[u8]) {
+            self.store
+                .delete(&BlobHash::from_content(content))
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_lookup_hit_with_outputs_absent_writes_nothing() {
+        let fx = Fixture::new().await;
+        fs::remove_file(&fx.output).await.unwrap();
+
+        let pending = fx.cache.lookup(KEY, RECIPE).await;
+
+        assert!(pending.is_some());
+        assert!(!fx.output.exists());
+        assert_eq!(fx.store.gets(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_lookup_with_outputs_present_reads_no_blob() {
+        let fx = Fixture::new().await;
+
+        let pending = fx.cache.lookup(KEY, RECIPE).await;
+
+        assert!(pending.is_some());
+        assert_eq!(fx.store.gets(), 0);
+    }
+
+    enum MissKind {
+        Disabled,
+        NoRecord,
+        CorruptLocalRecord,
+        MissingOutputBlob,
+        MissingStreamBlob,
+        RemoteManifestError,
+        RemoteManifestMalformed,
+        FailedBlobCheck,
+    }
+
+    #[test_case::test_case(MissKind::Disabled ; "cache disabled")]
+    #[test_case::test_case(MissKind::NoRecord ; "no recorded result")]
+    #[test_case::test_case(MissKind::CorruptLocalRecord ; "unreadable local record")]
+    #[test_case::test_case(MissKind::MissingOutputBlob ; "missing output blob")]
+    #[test_case::test_case(MissKind::MissingStreamBlob ; "missing stream blob")]
+    #[test_case::test_case(MissKind::RemoteManifestError ; "remote manifest error")]
+    #[test_case::test_case(MissKind::RemoteManifestMalformed ; "malformed remote manifest")]
+    #[test_case::test_case(MissKind::FailedBlobCheck ; "failed blob existence check")]
+    #[tokio::test]
+    async fn test_lookup_miss(kind: MissKind) {
+        let fx = Fixture::new().await;
+        fs::remove_file(&fx.output).await.unwrap();
+        let mut key = KEY;
+        let disabled = Cache::disabled();
+        let mut cache = &fx.cache;
+
+        match kind {
+            MissKind::Disabled => cache = &disabled,
+            MissKind::NoRecord => key = "unrecorded",
+            MissKind::CorruptLocalRecord => {
+                fs::write(fx.local_manifest(), b"not json").await.unwrap();
+            }
+            MissKind::MissingOutputBlob => fx.delete_blob(OUTPUT).await,
+            MissKind::MissingStreamBlob => fx.delete_blob(b"out").await,
+            MissKind::RemoteManifestError => {
+                key = "unrecorded";
+                fx.store.set_remote_manifest(RemoteManifest::Error);
+            }
+            MissKind::RemoteManifestMalformed => {
+                key = "unrecorded";
+                // The empty blob is what a default `ActionResult` points at, so only the
+                // parse failure can make this a miss.
+                fx.store.put(Bytes::new()).await.unwrap();
+                fx.store
+                    .set_remote_manifest(RemoteManifest::Bytes(Bytes::from_static(b"not json")));
+            }
+            MissKind::FailedBlobCheck => fx
+                .store
+                .fail_contains
+                .store(true, std::sync::atomic::Ordering::SeqCst),
+        }
+
+        assert!(cache.lookup(key, RECIPE).await.is_none());
+        assert!(!fx.output.exists());
+        assert_eq!(fx.store.gets(), 0);
+    }
+
+    /// A result recorded only in the remote store is a pending hit and is stored locally,
+    /// so a later lookup hits without the remote. When the local store cannot be written
+    /// (here `ac` is a file, not a directory) the lookup still hits; only the later one misses.
+    #[test_case::test_case(true ; "local store writable")]
+    #[test_case::test_case(false ; "local store unwritable")]
+    #[tokio::test]
+    async fn test_lookup_hit_from_remote_manifest(local_writable: bool) {
+        let fx = Fixture::new().await;
+        fs::remove_file(&fx.output).await.unwrap();
+        let manifest = fs::read(fx.local_manifest()).await.unwrap();
+        let ac_dir = fx.temp.path().join("cache/ac");
+        fs::remove_dir_all(&ac_dir).await.unwrap();
+        if local_writable {
+            fs::create_dir(&ac_dir).await.unwrap();
+        } else {
+            fs::write(&ac_dir, b"").await.unwrap();
+        }
+        fx.store
+            .set_remote_manifest(RemoteManifest::Bytes(Bytes::from(manifest)));
+
+        assert!(fx.cache.lookup(KEY, RECIPE).await.is_some());
+        assert!(!fx.output.exists());
+        assert_eq!(fx.store.gets(), 0);
+
+        fx.store.set_remote_manifest(RemoteManifest::Absent);
+        assert_eq!(fx.cache.lookup(KEY, RECIPE).await.is_some(), local_writable);
+    }
+
+    #[tokio::test]
+    async fn test_restore_writes_outputs_and_returns_streams() {
+        let fx = Fixture::new().await;
+        fs::remove_file(&fx.output).await.unwrap();
+        let pending = fx.cache.lookup(KEY, RECIPE).await.unwrap();
+
+        let restored = fx.cache.restore(pending).await.unwrap();
+
+        assert_eq!(restored.stdout, "out");
+        assert_eq!(restored.stderr, "err");
+        assert_eq!(restored.exit_code, 7);
+        assert_eq!(fs::read(&fx.output).await.unwrap(), OUTPUT);
+    }
+
+    #[tokio::test]
+    async fn test_restore_writes_output_deleted_after_lookup() {
+        let fx = Fixture::new().await;
+        let pending = fx.cache.lookup(KEY, RECIPE).await.unwrap();
+        fs::remove_file(&fx.output).await.unwrap();
+
+        fx.cache.restore(pending).await.unwrap();
+
+        assert_eq!(fs::read(&fx.output).await.unwrap(), OUTPUT);
+    }
+
+    #[tokio::test]
+    async fn test_restore_skips_output_back_on_disk_after_lookup() {
+        let fx = Fixture::new().await;
+        fs::remove_file(&fx.output).await.unwrap();
+        let pending = fx.cache.lookup(KEY, RECIPE).await.unwrap();
+        fs::write(&fx.output, OUTPUT).await.unwrap();
+        fx.delete_blob(OUTPUT).await;
+
+        let restored = fx.cache.restore(pending).await.unwrap();
+
+        assert_eq!(restored.stdout, "out");
+        assert_eq!(fx.store.gets(), 2);
+    }
+
+    #[test_case::test_case(OUTPUT ; "output blob")]
+    #[test_case::test_case(b"out" ; "stream blob")]
+    #[tokio::test]
+    async fn test_restore_fails_when_blob_vanishes_after_lookup(blob: &[u8]) {
+        let fx = Fixture::new().await;
+        fs::remove_file(&fx.output).await.unwrap();
+        let pending = fx.cache.lookup(KEY, RECIPE).await.unwrap();
+        fx.delete_blob(blob).await;
+
+        assert!(fx.cache.restore(pending).await.is_err());
     }
 }

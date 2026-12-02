@@ -157,8 +157,30 @@ impl ToolConfig {
         let available = std::thread::available_parallelism().unwrap().get();
         let available_minus_reserved = available.saturating_sub(self.reserved_threads);
 
-        // Take the minimum of user-configured max_parallel and available threads minus reserved
-        std::cmp::min(self.max_parallel, available_minus_reserved)
+        // Take the minimum of user-configured max_parallel and available threads minus reserved,
+        // but never below 1 so the scheduler always has a permit to hand out.
+        std::cmp::min(self.max_parallel, available_minus_reserved).max(1)
+    }
+
+    /// Capacity of this bake process in cores: `effective_max_parallel`, lowered to an
+    /// inherited `BAKE_CPUS` value when one is set. The caller passes the variable's value
+    /// in; this function does not read the environment.
+    ///
+    /// Returns an error naming `BAKE_CPUS` and its value unless the value is plain ASCII
+    /// digits forming a whole number of at least 1.
+    pub fn process_capacity(&self, inherited_bake_cpus: Option<&str>) -> Result<usize, String> {
+        let effective = self.effective_max_parallel();
+        let Some(raw) = inherited_bake_cpus else {
+            return Ok(effective);
+        };
+        match raw.parse::<usize>() {
+            Ok(cpus) if cpus >= 1 && raw.bytes().all(|b| b.is_ascii_digit()) => {
+                Ok(cpus.min(effective))
+            }
+            _ => Err(format!(
+                "BAKE_CPUS must be a whole number of at least 1, got {raw:?}"
+            )),
+        }
     }
 }
 
@@ -206,6 +228,7 @@ mod tests {
     use super::*;
     use serde_yaml;
     use std::path::PathBuf;
+    use test_case::test_case;
 
     #[test]
     fn test_local_cache_config_default() {
@@ -505,7 +528,7 @@ reservedThreads: 0
         assert_eq!(default_config.max_parallel, available);
         assert_eq!(
             default_config.effective_max_parallel(),
-            available.saturating_sub(1)
+            available.saturating_sub(1).max(1)
         );
 
         // Test when both max_parallel and reserved_threads are explicitly set
@@ -540,12 +563,13 @@ reservedThreads: 0
 reservedThreads: 2
 "#;
         let config: ToolConfig = serde_yaml::from_str(yaml).unwrap();
-        let expected = std::cmp::min(config.max_parallel, available.saturating_sub(2));
+        let expected = std::cmp::min(config.max_parallel, available.saturating_sub(2)).max(1);
         assert_eq!(config.effective_max_parallel(), expected);
 
         // Test default behavior - should take min of default max_parallel and (available - 1)
         let default_config = ToolConfig::default();
-        let expected = std::cmp::min(default_config.max_parallel, available.saturating_sub(1));
+        let expected =
+            std::cmp::min(default_config.max_parallel, available.saturating_sub(1)).max(1);
         assert_eq!(default_config.effective_max_parallel(), expected);
 
         // Test with both maxParallel and reservedThreads explicitly set
@@ -570,5 +594,54 @@ reservedThreads: 1
         assert_eq!(config.reserved_threads, 2);
         // Should use (available-2) since it's lower than maxParallel
         assert_eq!(config.effective_max_parallel(), available.saturating_sub(2));
+    }
+
+    #[test]
+    fn test_effective_max_parallel_never_below_one() {
+        let available = std::thread::available_parallelism().unwrap().get();
+        let config = ToolConfig {
+            reserved_threads: available + 5,
+            ..ToolConfig::default()
+        };
+        assert_eq!(config.effective_max_parallel(), 1);
+
+        let config = ToolConfig {
+            max_parallel: 0,
+            ..ToolConfig::default()
+        };
+        assert_eq!(config.effective_max_parallel(), 1);
+    }
+
+    #[test_case(None, 6; "unset keeps effective")]
+    #[test_case(Some("2"), 2; "lower than effective")]
+    #[test_case(Some("6"), 6; "equal to effective")]
+    #[test_case(Some("8"), 6; "higher than effective")]
+    fn test_process_capacity_bounds(bake_cpus: Option<&str>, expected: usize) {
+        // Effective maxParallel is min(6, available) with no reserved threads, so it is 6
+        // only on hosts with at least 6 cores; smaller hosts cannot exercise these cases.
+        if std::thread::available_parallelism().unwrap().get() < 6 {
+            return;
+        }
+        let config = ToolConfig {
+            max_parallel: 6,
+            reserved_threads: 0,
+            ..ToolConfig::default()
+        };
+        assert_eq!(config.process_capacity(bake_cpus), Ok(expected));
+    }
+
+    #[test_case("0"; "zero")]
+    #[test_case("-1"; "negative")]
+    #[test_case("abc"; "letters")]
+    #[test_case(""; "empty")]
+    #[test_case("+4"; "plus sign")]
+    #[test_case(" 4"; "leading space")]
+    #[test_case("4.0"; "decimal")]
+    fn test_process_capacity_rejects_invalid(bake_cpus: &str) {
+        let err = ToolConfig::default()
+            .process_capacity(Some(bake_cpus))
+            .unwrap_err();
+        assert!(err.contains("BAKE_CPUS"), "{err}");
+        assert!(err.contains(&format!("{bake_cpus:?}")), "{err}");
     }
 }

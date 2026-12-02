@@ -4,6 +4,8 @@
 pub mod baker;
 pub mod cache;
 pub mod execution_plan;
+#[cfg(unix)]
+pub mod machine;
 pub mod project;
 pub mod template;
 pub mod update;
@@ -501,6 +503,8 @@ pub async fn handle_render(args: &Args) -> anyhow::Result<()> {
         #[serde(skip_serializing_if = "Vec::is_empty")]
         environment: Vec<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
+        cpus: Option<serde_yaml::Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         dependencies: Option<Vec<String>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         cache: Option<crate::project::RecipeCacheConfig>,
@@ -531,6 +535,7 @@ pub async fn handle_render(args: &Args) -> anyhow::Result<()> {
                             description: recipe.description.clone(),
                             variables: recipe.variables.clone(),
                             environment: recipe.environment.clone(),
+                            cpus: recipe.cpus.clone(),
                             dependencies: recipe.dependencies.clone(),
                             cache: recipe.cache.clone(),
                             run: recipe.run.clone(),
@@ -1140,6 +1145,15 @@ pub async fn run_bake(args: Args) -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // A recipe command that runs bake passes its CPU grant down in BAKE_CPUS. A value that
+    // is not valid Unicode is passed on lossily, so it is refused naming what was found.
+    let inherited_bake_cpus = std::env::var_os(crate::project::BAKE_CPUS_ENV)
+        .map(|raw| raw.to_string_lossy().into_owned());
+    let process_capacity = project
+        .config
+        .process_capacity(inherited_bake_cpus.as_deref())
+        .map_err(anyhow::Error::msg)?;
+
     // Handle cache override options
     if args.skip_cache {
         println!("Skipping cache...");
@@ -1283,7 +1297,7 @@ pub async fn run_bake(args: Args) -> anyhow::Result<()> {
     };
 
     // Execute recipes
-    baker::bake(project, cache, execution_plan, false).await
+    baker::bake(project, cache, execution_plan, false, process_capacity).await
 }
 
 /// Write recipe names to an arbitrary writer (for testability)

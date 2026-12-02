@@ -89,6 +89,7 @@ mod tests {
             processed_variables: IndexMap::new(),
             run: format!("echo 'Running {name}'"),
             run_status: Default::default(),
+            cpus: None,
             config_path: PathBuf::from(format!("{cookbook}.yml")),
             template: None,
             parameters: BTreeMap::new(),
