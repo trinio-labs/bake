@@ -1,8 +1,6 @@
 # Bake
 
-## Unreleased
-
-Every change below alters how recipe commands behave for every user, whatever the project's configuration.
+## v2.5.0 - 2026-12-02
 
 ### Added
 
@@ -14,6 +12,8 @@ Every change below alters how recipe commands behave for every user, whatever th
 - **Waiting for machine slots is shown** - On a terminal, the spinner of each recipe waiting for machine slots says `(waiting for machine slots)` until it starts. When bake's output is not a terminal, or `verbose` is on, bake prints one line the first time a recipe of the run waits, however many wait. A run in which a recipe waited, successful or failed, ends with the time during which at least one of its recipes was waiting, such as `Waited 12.0s for machine slots`; a run that never waited and a cancelled run print no such line.
 
 ### Changed
+
+Every change in this section alters how recipe commands behave for every user, whatever the project's configuration.
 
 - **Cancelling stops running recipe commands** - Ctrl-C, a SIGTERM to bake (as `kill <pid>` sends) and a recipe failure with `fastFail` on now stop every running recipe command together with every process left in its process group. Bake sends each group SIGTERM, sends SIGKILL 5 seconds later to any group that still has a process (even when the command itself has already exited), and waits for the commands to end before it exits non-zero. If processes bake may not signal are still left in a group 5 seconds after that, bake prints a warning naming the group and exits. Recipes that have not started by then never start. In v2.4.0 a SIGTERM or a fast-fail left commands running. A process that moves itself out of the command's process group, such as a daemon, is not stopped.
 - **Recipe commands run in their own process group** - Each recipe command, and the processes it starts, now runs in a process group of its own rather than in bake's, so a Ctrl-C at the terminal reaches only bake, which then stops the commands as described above.
