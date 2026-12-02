@@ -263,12 +263,14 @@ pub fn project_with_cookbook(config: &[&str], recipes: &str) -> TempDir {
 
 /// The `bake` binary baking `target` in `project` with `stdin` as its standard input.
 /// It does not inherit `BAKE_CPUS`, so a test runner started by bake does not lower
-/// its capacity.
+/// its capacity, and it takes no machine slots, so it never uses the user's machine ledger
+/// in `~/.bake`.
 #[allow(dead_code)]
 pub fn bake_recipe(project: &Path, target: &str, stdin: Stdio) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_bake"));
     cmd.args(["-p", project.to_str().unwrap(), target])
         .env_remove("BAKE_CPUS")
+        .env("BAKE_NO_MACHINE_LIMIT", "1")
         .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

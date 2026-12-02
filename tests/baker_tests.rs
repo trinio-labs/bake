@@ -87,6 +87,7 @@ async fn test_run_all_recipes() {
         execution_plan,
         false,
         capacity(&project),
+        None,
     )
     .await;
     assert!(result.is_ok());
@@ -105,6 +106,7 @@ async fn test_run_bar_recipes_only() {
         execution_plan,
         false,
         capacity(&project),
+        None,
     )
     .await;
     assert!(result.is_ok());
@@ -149,6 +151,7 @@ async fn test_recipe_failure_handling() {
         execution_plan,
         false,
         capacity(&project),
+        None,
     )
     .await;
     assert!(result.is_err());
@@ -272,15 +275,23 @@ async fn test_cache_lookups_do_not_hold_execution_permits() {
         plan.clone(),
         false,
         capacity(&project),
+        None,
     )
     .await
     .unwrap();
 
     let (cache, _) = build_slow_cache(&project, RESTORE_DELAY, CacheConfig::default()).await;
     let started = Instant::now();
-    baker::bake(project.clone(), cache, plan, false, capacity(&project))
-        .await
-        .unwrap();
+    baker::bake(
+        project.clone(),
+        cache,
+        plan,
+        false,
+        capacity(&project),
+        None,
+    )
+    .await
+    .unwrap();
     let elapsed = started.elapsed();
 
     // Every hit reads two blobs (stdout and stderr), so one restore costs twice the delay and
@@ -324,15 +335,23 @@ async fn test_cache_transfers_share_one_limit() {
         plan.clone(),
         false,
         capacity(&project),
+        None,
     )
     .await
     .unwrap();
 
     let (cache, peak_in_flight) =
         build_slow_cache(&project, Duration::from_millis(50), one_at_a_time).await;
-    baker::bake(project.clone(), cache, plan, false, capacity(&project))
-        .await
-        .unwrap();
+    baker::bake(
+        project.clone(),
+        cache,
+        plan,
+        false,
+        capacity(&project),
+        None,
+    )
+    .await
+    .unwrap();
 
     // Per-call semaphores would give each recipe its own budget of 1, so four restores would
     // overlap. One shared budget keeps it at a single read at a time.
@@ -448,7 +467,7 @@ async fn bake_logged(
     let events = project.root_path.join(common::EVENTS);
     let _ = std::fs::remove_file(&events);
     let cache = cache(&project).await;
-    baker::bake(project, cache, plan, false, capacity)
+    baker::bake(project, cache, plan, false, capacity, None)
         .await
         .unwrap();
     common::events(&events)
@@ -625,7 +644,7 @@ async fn test_a_command_that_fails_to_start_gives_its_cores_back() {
 
     let result = tokio::time::timeout(
         Duration::from_secs(10),
-        baker::bake(project.clone(), cache, plan, false, 1),
+        baker::bake(project.clone(), cache, plan, false, 1, None),
     )
     .await
     .expect("bake did not finish within 10 s");

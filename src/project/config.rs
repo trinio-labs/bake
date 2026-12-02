@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -170,18 +170,237 @@ impl ToolConfig {
     /// digits forming a whole number of at least 1.
     pub fn process_capacity(&self, inherited_bake_cpus: Option<&str>) -> Result<usize, String> {
         let effective = self.effective_max_parallel();
-        let Some(raw) = inherited_bake_cpus else {
-            return Ok(effective);
-        };
-        match raw.parse::<usize>() {
-            Ok(cpus) if cpus >= 1 && raw.bytes().all(|b| b.is_ascii_digit()) => {
-                Ok(cpus.min(effective))
+        match inherited_bake_cpus {
+            Some(raw) => Ok(parse_bake_cpus(raw)?.min(effective)),
+            None => Ok(effective),
+        }
+    }
+}
+
+/// Parse a `BAKE_CPUS` value: plain ASCII digits forming a whole number of at least 1.
+fn parse_bake_cpus(raw: &str) -> Result<usize, String> {
+    match raw.parse::<usize>() {
+        Ok(cpus) if cpus >= 1 && raw.bytes().all(|b| b.is_ascii_digit()) => Ok(cpus),
+        _ => Err(format!(
+            "BAKE_CPUS must be a whole number of at least 1, got {raw:?}"
+        )),
+    }
+}
+
+/// Overcommit factor used when the user settings file does not set one.
+const DEFAULT_OVERCOMMIT_FACTOR: f64 = 1.5;
+
+/// Whether this bake process takes machine slots, resolved once at start from the
+/// environment and the user settings file `~/.bake/config.yaml`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MachineSettings {
+    /// The process takes no machine slots: it was started by a parent bake (inherited
+    /// `BAKE_CPUS`), the user opted out with `BAKE_NO_MACHINE_LIMIT`, or the settings
+    /// file sets `machineLimit: off`.
+    NoSlots,
+    /// The process takes machine slots. `machine_limit` is the most CPU cores that may be
+    /// granted at once to recipe commands across every bake process of this OS user on this
+    /// machine, other than by idle admission. `overcommit_factor` is the multiple of the
+    /// machine limit that the total of CPU grants may reach through idle admission; 1.0
+    /// turns idle admission off.
+    Slots {
+        machine_limit: u32,
+        overcommit_factor: f64,
+    },
+}
+
+/// Raw shape of `~/.bake/config.yaml`. Each value is validated as it is deserialized, so a
+/// refusal names the setting, the value the user wrote and its line.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct UserSettingsFile {
+    machine_limit: Option<MachineLimitSetting>,
+    overcommit_factor: Option<OvercommitFactorSetting>,
+}
+
+/// A valid `machineLimit` value: a whole number of at least 1, or lower-case `off`.
+enum MachineLimitSetting {
+    Off,
+    Cores(u32),
+}
+
+impl MachineLimitSetting {
+    fn validate(value: serde_yaml::Value) -> Result<Self, String> {
+        match &value {
+            serde_yaml::Value::String(s) if s == "off" => return Ok(Self::Off),
+            serde_yaml::Value::Number(n) => {
+                if let Some(Ok(limit)) = n.as_u64().map(u32::try_from)
+                    && limit >= 1
+                {
+                    return Ok(Self::Cores(limit));
+                }
+            }
+            _ => {}
+        }
+        Err(format!(
+            "must be a whole number of at least 1 or off, got {}",
+            describe(&value)
+        ))
+    }
+}
+
+impl<'de> Deserialize<'de> for MachineLimitSetting {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(Validated(Self::validate))
+    }
+}
+
+/// A valid `overcommitFactor` value: a finite number of at least 1.0.
+struct OvercommitFactorSetting(f64);
+
+impl OvercommitFactorSetting {
+    fn validate(value: serde_yaml::Value) -> Result<Self, String> {
+        match value.as_f64() {
+            Some(factor) if value.is_number() && factor.is_finite() && factor >= 1.0 => {
+                Ok(Self(factor))
             }
             _ => Err(format!(
-                "BAKE_CPUS must be a whole number of at least 1, got {raw:?}"
+                "must be a finite number of at least 1.0, got {}",
+                describe(&value)
             )),
         }
     }
+}
+
+impl<'de> Deserialize<'de> for OvercommitFactorSetting {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(Validated(Self::validate))
+    }
+}
+
+/// Visits any YAML value and passes it to a validation function. The refusal is raised
+/// inside the visit, where serde_yaml still knows the value's position and adds its line.
+struct Validated<T>(fn(serde_yaml::Value) -> Result<T, String>);
+
+impl<T> Validated<T> {
+    fn check<E: serde::de::Error>(self, value: serde_yaml::Value) -> Result<T, E> {
+        (self.0)(value).map_err(E::custom)
+    }
+}
+
+impl<'de, T> serde::de::Visitor<'de> for Validated<T> {
+    type Value = T;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a YAML value")
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<T, E> {
+        self.check(serde_yaml::Value::Bool(v))
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<T, E> {
+        self.check(serde_yaml::Value::Number(v.into()))
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<T, E> {
+        self.check(serde_yaml::Value::Number(v.into()))
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<T, E> {
+        self.check(serde_yaml::Value::Number(v.into()))
+    }
+
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<T, E> {
+        self.check(serde_yaml::Value::String(v.to_owned()))
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<T, E> {
+        self.check(serde_yaml::Value::Null)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<T, A::Error> {
+        let value =
+            serde_yaml::Value::deserialize(serde::de::value::SeqAccessDeserializer::new(seq))?;
+        self.check(value)
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+        let value =
+            serde_yaml::Value::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+        self.check(value)
+    }
+}
+
+impl MachineSettings {
+    /// Resolve the machine settings. The caller passes in the home directory (as
+    /// `dirs::home_dir` returns it), the values of `BAKE_NO_MACHINE_LIMIT` and an inherited
+    /// `BAKE_CPUS`, and the machine's available parallelism; this function reads no
+    /// environment variables itself.
+    ///
+    /// An inherited `BAKE_CPUS` is always validated and, when valid, means no machine slots.
+    /// Otherwise a non-empty `BAKE_NO_MACHINE_LIMIT` means no machine slots without reading
+    /// the settings file. Otherwise `<home>/.bake/config.yaml` is read when present; the
+    /// default machine limit is the available parallelism minus one (at least 1) and the
+    /// default overcommit factor is 1.5.
+    ///
+    /// Returns an error naming the problem for an invalid `BAKE_CPUS`, or for a settings
+    /// file that cannot be read or parsed, has unknown keys, or holds unusable values.
+    pub fn resolve(
+        home: Option<&Path>,
+        no_machine_limit: Option<&str>,
+        inherited_bake_cpus: Option<&str>,
+        available_parallelism: usize,
+    ) -> Result<Self, String> {
+        if let Some(raw) = inherited_bake_cpus {
+            parse_bake_cpus(raw)?;
+            return Ok(Self::NoSlots);
+        }
+        if no_machine_limit.is_some_and(|v| !v.is_empty()) {
+            return Ok(Self::NoSlots);
+        }
+
+        let default_limit =
+            u32::try_from(available_parallelism.saturating_sub(1).max(1)).unwrap_or(u32::MAX);
+        let Some(home) = home else {
+            return Ok(Self::Slots {
+                machine_limit: default_limit,
+                overcommit_factor: DEFAULT_OVERCOMMIT_FACTOR,
+            });
+        };
+        let path = home.join(".bake").join("config.yaml");
+        let content = match std::fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(format!("Cannot read {}: {e}", path.display())),
+        };
+        Self::from_file(&content, default_limit)
+            .map_err(|e| format!("Invalid user settings in {}: {e}", path.display()))
+    }
+
+    /// Parse and validate the settings file content, filling unset values from the
+    /// defaults. An empty or comments-only file sets nothing.
+    fn from_file(content: &str, default_limit: u32) -> Result<Self, String> {
+        let file: Option<UserSettingsFile> =
+            serde_yaml::from_str(content).map_err(|e| e.to_string())?;
+        let file = file.unwrap_or_default();
+        let overcommit_factor = file
+            .overcommit_factor
+            .map_or(DEFAULT_OVERCOMMIT_FACTOR, |factor| factor.0);
+        match file.machine_limit {
+            Some(MachineLimitSetting::Off) => Ok(Self::NoSlots),
+            Some(MachineLimitSetting::Cores(machine_limit)) => Ok(Self::Slots {
+                machine_limit,
+                overcommit_factor,
+            }),
+            None => Ok(Self::Slots {
+                machine_limit: default_limit,
+                overcommit_factor,
+            }),
+        }
+    }
+}
+
+/// Render a YAML value for an error message the way the user wrote it, as near as possible.
+fn describe(value: &serde_yaml::Value) -> String {
+    serde_yaml::to_string(value)
+        .map(|s| s.trim_end().to_string())
+        .unwrap_or_else(|_| format!("{value:?}"))
 }
 
 impl Default for ToolConfig {
@@ -643,5 +862,140 @@ reservedThreads: 1
             .unwrap_err();
         assert!(err.contains("BAKE_CPUS"), "{err}");
         assert!(err.contains(&format!("{bake_cpus:?}")), "{err}");
+    }
+
+    /// A home directory holding `.bake/config.yaml` with `content`.
+    fn home_with_settings(content: &str) -> tempfile::TempDir {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join(".bake")).unwrap();
+        std::fs::write(home.path().join(".bake/config.yaml"), content).unwrap();
+        home
+    }
+
+    fn slots(machine_limit: u32, overcommit_factor: f64) -> MachineSettings {
+        MachineSettings::Slots {
+            machine_limit,
+            overcommit_factor,
+        }
+    }
+
+    #[test_case(8, 7; "available minus one")]
+    #[test_case(1, 1; "at least one")]
+    fn test_machine_settings_default_without_file(available: usize, limit: u32) {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(
+            MachineSettings::resolve(Some(home.path()), None, None, available),
+            Ok(slots(limit, 1.5))
+        );
+        assert_eq!(
+            MachineSettings::resolve(None, None, None, available),
+            Ok(slots(limit, 1.5))
+        );
+    }
+
+    #[test_case("machineLimit: 4", slots(4, 1.5); "limit set")]
+    #[test_case("machineLimit: off", MachineSettings::NoSlots; "limit off")]
+    #[test_case("overcommitFactor: 2", slots(7, 2.0); "integer factor without limit")]
+    #[test_case("overcommitFactor: 1.25\nmachineLimit: 3", slots(3, 1.25); "both set")]
+    #[test_case("", slots(7, 1.5); "empty file")]
+    #[test_case("# nothing here\n", slots(7, 1.5); "comments only")]
+    #[test_case("machineLimit: ~", slots(7, 1.5); "null limit")]
+    fn test_machine_settings_from_file(content: &str, expected: MachineSettings) {
+        let home = home_with_settings(content);
+        assert_eq!(
+            MachineSettings::resolve(Some(home.path()), None, None, 8),
+            Ok(expected)
+        );
+    }
+
+    #[test_case("machineLimit: [4", "config.yaml"; "unparsable")]
+    #[test_case("machinelimit: 4", "machinelimit"; "unknown key")]
+    fn test_machine_settings_rejects_malformed_file(content: &str, named: &str) {
+        let home = home_with_settings(content);
+        let err = MachineSettings::resolve(Some(home.path()), None, None, 8).unwrap_err();
+        assert!(err.contains(named), "{err}");
+        assert!(err.contains("config.yaml"), "{err}");
+    }
+
+    #[test_case("machineLimit: 0", "machineLimit"; "limit zero")]
+    #[test_case("machineLimit: -1", "-1"; "limit negative")]
+    #[test_case("machineLimit: 4.0", "4.0"; "limit not an integer")]
+    #[test_case("machineLimit: Off", "Off"; "limit off capitalised")]
+    #[test_case("machineLimit: OFF", "OFF"; "limit off upper case")]
+    #[test_case("machineLimit: \"4\"", "machineLimit"; "limit quoted number")]
+    #[test_case("machineLimit: 4294967296", "4294967296"; "limit too large")]
+    #[test_case("overcommitFactor: 0.5", "0.5"; "factor below one")]
+    #[test_case("overcommitFactor: .nan", "overcommitFactor"; "factor nan")]
+    #[test_case("overcommitFactor: .inf", "overcommitFactor"; "factor infinite")]
+    #[test_case("overcommitFactor: high", "high"; "factor not a number")]
+    #[test_case("machineLimit: off\novercommitFactor: 0.5", "overcommitFactor"; "off with invalid factor")]
+    fn test_machine_settings_rejects_invalid_file(content: &str, named: &str) {
+        let home = home_with_settings(content);
+        let err = MachineSettings::resolve(Some(home.path()), None, None, 8).unwrap_err();
+        assert!(err.contains(named), "{err}");
+        assert!(err.contains("config.yaml"), "{err}");
+        assert!(err.contains("line"), "{err}");
+    }
+
+    #[test]
+    fn test_machine_settings_rejects_directory_at_settings_path() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".bake/config.yaml")).unwrap();
+        let err = MachineSettings::resolve(Some(home.path()), None, None, 8).unwrap_err();
+        assert!(err.contains("config.yaml"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_machine_settings_rejects_unreadable_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = home_with_settings("machineLimit: 4");
+        let path = home.path().join(".bake/config.yaml");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads the file regardless of its mode, so there is nothing to refuse.
+        if std::fs::read_to_string(&path).is_ok() {
+            return;
+        }
+        let err = MachineSettings::resolve(Some(home.path()), None, None, 8).unwrap_err();
+        assert!(err.contains("config.yaml"), "{err}");
+    }
+
+    #[test]
+    fn test_machine_settings_opt_out_skips_broken_file() {
+        let home = home_with_settings("machineLimit: [4");
+        assert_eq!(
+            MachineSettings::resolve(Some(home.path()), Some("1"), None, 8),
+            Ok(MachineSettings::NoSlots)
+        );
+    }
+
+    #[test]
+    fn test_machine_settings_empty_opt_out_is_ignored() {
+        let home = home_with_settings("machineLimit: 4");
+        assert_eq!(
+            MachineSettings::resolve(Some(home.path()), Some(""), None, 8),
+            Ok(slots(4, 1.5))
+        );
+    }
+
+    #[test_case("machineLimit: 4", None; "without opt-out")]
+    #[test_case("machineLimit: 4", Some("1"); "with opt-out")]
+    #[test_case("machineLimit: [4", None; "broken file is not read")]
+    fn test_machine_settings_inherited_bake_cpus_takes_no_slots(
+        content: &str,
+        opt_out: Option<&str>,
+    ) {
+        let home = home_with_settings(content);
+        assert_eq!(
+            MachineSettings::resolve(Some(home.path()), opt_out, Some("2"), 8),
+            Ok(MachineSettings::NoSlots)
+        );
+    }
+
+    #[test_case(None; "without opt-out")]
+    #[test_case(Some("1"); "with opt-out")]
+    fn test_machine_settings_rejects_invalid_inherited_bake_cpus(opt_out: Option<&str>) {
+        let err = MachineSettings::resolve(None, opt_out, Some("0"), 8).unwrap_err();
+        assert!(err.contains("BAKE_CPUS"), "{err}");
     }
 }

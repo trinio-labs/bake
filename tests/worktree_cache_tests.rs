@@ -1,12 +1,12 @@
 // End-to-end tests for sharing the local cache across git worktrees.
 //
-// These drive `bake::run_bake` (the CLI entry point) or the `bake` binary so the
+// These drive `bake::run_bake_with_home` (the CLI entry point) or the `bake` binary so the
 // wiring in lib.rs that picks the cache directory is exercised, not just
 // `resolve_cache_path`.
 
 use std::path::{Path, PathBuf};
 
-use bake::{Args, project::GIT_LOCAL_ENV_VARS, run_bake};
+use bake::{Args, project::GIT_LOCAL_ENV_VARS, run_bake_with_home};
 use clap::Parser;
 use tempfile::TempDir;
 use test_case::test_case;
@@ -85,10 +85,18 @@ fn setup_repo(project_rel: &str) -> Repo {
     }
 }
 
+/// Runs bake in this process, with a home directory of its own so that it keeps away from
+/// the user's settings and machine ledger.
 async fn bake(project: &Path, extra: &[&str]) {
     let mut argv = vec!["bake", "-p", project.to_str().unwrap()];
     argv.extend_from_slice(extra);
-    run_bake(Args::try_parse_from(argv).unwrap()).await.unwrap();
+    let home = TempDir::new().unwrap();
+    run_bake_with_home(
+        Args::try_parse_from(argv).unwrap(),
+        Some(home.path().to_owned()),
+    )
+    .await
+    .unwrap();
 }
 
 /// EX-003: a recipe baked in the main worktree is a cache hit in a linked worktree.
@@ -153,6 +161,8 @@ fn test_inherited_git_location_vars_do_not_move_cache(
     for v in GIT_LOCAL_ENV_VARS {
         cmd.env_remove(v);
     }
+    // Takes no machine slots, so it never uses the user's machine ledger.
+    cmd.env("BAKE_NO_MACHINE_LIMIT", "1");
     let output = cmd
         .args([
             "-p",

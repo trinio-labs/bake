@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     io::{IsTerminal, Write},
     os::unix::process::{CommandExt, ExitStatusExt},
     path::PathBuf,
@@ -18,12 +18,13 @@ use tokio::{
     process::{ChildStderr, ChildStdout},
     signal::unix::{Signal, SignalKind, signal},
     task::{AbortHandle, JoinHandle, JoinSet},
+    time::MissedTickBehavior,
 };
 
 use crate::{
     cache::{Cache, PendingHit, RestoredHit},
     execution_plan,
-    machine::process::{Coordinator, Request, Start},
+    machine::process::{Coordinator, Request, SharedLedger, Start},
     project::{
         BAKE_CPUS_ENV, BakeProject, CpuRequest, Recipe, RunStatus, Status, config::ToolConfig,
         hashing::RecipeHasher,
@@ -35,7 +36,9 @@ use crate::{
 /// Each execution level looks up every recipe in the cache at once and restores the hits
 /// without holding any capacity. The misses, and the hits whose restore fails, start as the
 /// process's [`Coordinator`] admits them, each with a CPU grant its command sees as
-/// `BAKE_CPUS`. A command's cores come back as soon as it exits.
+/// `BAKE_CPUS`. A command's cores come back as soon as it exits. While recipes are ready or
+/// waiting, the coordinator also looks every [`POLL_INTERVAL`] for slots other bake processes
+/// freed.
 ///
 /// # Arguments
 /// * `project` - An `Arc` wrapped `BakeProject` instance containing project configuration and recipes.
@@ -44,6 +47,9 @@ use crate::{
 /// * `show_plan` - Whether to show the full execution plan details.
 /// * `process_capacity` - The most cores the grants of this process's running commands may
 ///   total, as worked out by [`ToolConfig::process_capacity`]; at least 1 is used.
+/// * `shared_ledger` - This process's place in the machine ledger shared by the bake processes
+///   of this OS user, or `None` to take no machine slots and run within `process_capacity`
+///   alone. The run leaves the shared ledger when it ends.
 ///
 pub async fn bake(
     project: Arc<BakeProject>,
@@ -51,6 +57,7 @@ pub async fn bake(
     execution_plan: Vec<Vec<Recipe>>,
     show_plan: bool,
     process_capacity: usize,
+    shared_ledger: Option<SharedLedger>,
 ) -> anyhow::Result<()> {
     // Create .bake directories
     project.create_project_bake_dirs()?;
@@ -89,7 +96,12 @@ pub async fn bake(
             recipe_hashes.insert(recipe_fqn, hash);
         }
     }
-    let requests = size_requests(&execution_plan, capacity, project.config.verbose)?;
+    // A process that takes machine slots is never granted more cores at once than the machine
+    // limit, so no request is sized above it.
+    let most_cores = shared_ledger
+        .as_ref()
+        .map_or(capacity, |shared| capacity.min(shared.machine_limit));
+    let requests = size_requests(&execution_plan, most_cores, project.config.verbose)?;
 
     let multi_progress = MultiProgress::new();
     let mut execution_results: BTreeMap<String, RunStatus> = BTreeMap::new();
@@ -101,7 +113,16 @@ pub async fn bake(
         commands: Arc::new(Commands::new(ended_tx)),
     };
     let commands = &baking.commands;
-    let mut coordinator = Coordinator::new(capacity);
+    let coordinator = match shared_ledger {
+        Some(shared_ledger) => Coordinator::shared(capacity, shared_ledger),
+        None => Coordinator::new(capacity),
+    };
+    // Spinners show which recipes wait for machine slots; without them, one line says so.
+    let wait_notice = project.config.verbose || multi_progress.is_hidden();
+    let mut coordinator =
+        CoordinatorThread::spawn(coordinator, multi_progress.clone(), wait_notice)?;
+    let mut poll = tokio::time::interval(POLL_INTERVAL);
+    poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
     // Listened to for the whole run, so a signal between levels is not lost.
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
@@ -142,15 +163,18 @@ pub async fn bake(
                 },
             );
         }
-        let starts = coordinator.start_level(tasks.len(), misses);
-        baking.start(&mut tasks, &level, starts);
+        let awaiting = tasks.len();
+        let starts = coordinator
+            .send(move |coordinator| coordinator.start_level(awaiting, misses))
+            .await;
+        baking.start(&mut tasks, &level, starts, &coordinator.waiting);
 
         let mut level_failed_due_to_error_or_panic = false;
         // Written only once the level's commands are no longer running.
         let mut task_panics = Vec::new();
         loop {
             // The level ends once every task has finished and every command's end is taken.
-            let level_done = tasks.is_empty() && coordinator.is_idle();
+            let level_done = tasks.is_empty() && coordinator.idle;
             if level_done || (level_failed_due_to_error_or_panic && project.config.fast_fail) {
                 break;
             }
@@ -158,8 +182,7 @@ pub async fn bake(
                 biased;
                 // Prefer a cancel signal over everything else.
                 _ = cancel_requested(&mut interrupt, &mut terminate) => {
-                    coordinator.cancel();
-                    let unstopped = cancel_level(commands, &mut tasks).await;
+                    let unstopped = cancel_run(&mut coordinator, commands, &mut tasks).await;
                     finish_cancelled(&level);
                     // Ignores a failed write: bake exits non-zero either way.
                     let _ = writeln!(std::io::stdout(), "Cancel requested, stopped running recipes.");
@@ -185,8 +208,10 @@ pub async fn bake(
                         level_failed_due_to_error_or_panic = true;
                     }
                     _ => {
-                        let starts = coordinator.ended(&end.recipe);
-                        baking.start(&mut tasks, &level, starts);
+                        let starts = coordinator
+                            .send(move |coordinator| coordinator.ended(&end.recipe))
+                            .await;
+                        baking.start(&mut tasks, &level, starts, &coordinator.waiting);
                     }
                 },
                 // Then the next finished task.
@@ -194,13 +219,18 @@ pub async fn bake(
                     Ok(Step::Answered { recipe, hit: Some(pending) }) => {
                         let progress_bar = level[&recipe].progress_bar.clone();
                         baking.restore(&mut tasks, recipe, pending, progress_bar);
-                        let starts = coordinator.answered(None);
-                        baking.start(&mut tasks, &level, starts);
+                        let starts = coordinator
+                            .send(|coordinator| coordinator.answered(None))
+                            .await;
+                        baking.start(&mut tasks, &level, starts, &coordinator.waiting);
                     }
                     Ok(Step::Answered { recipe, hit: None }) => {
                         debug!("Cache miss for recipe: {recipe}. Proceeding with execution.");
-                        let starts = coordinator.answered(Some(requests[&recipe].clone()));
-                        baking.start(&mut tasks, &level, starts);
+                        let miss = requests[&recipe].clone();
+                        let starts = coordinator
+                            .send(move |coordinator| coordinator.answered(Some(miss)))
+                            .await;
+                        baking.start(&mut tasks, &level, starts, &coordinator.waiting);
                     }
                     Ok(Step::Restored { recipe, restored: Ok(_) }) => {
                         execution_results.insert(recipe, RunStatus {
@@ -210,8 +240,11 @@ pub async fn bake(
                     }
                     Ok(Step::Restored { recipe, restored: Err(e) }) => {
                         debug!("Cache check error for recipe {recipe}: {e}. Proceeding with execution.");
-                        let starts = coordinator.restore_failed(requests[&recipe].clone());
-                        baking.start(&mut tasks, &level, starts);
+                        let late_miss = requests[&recipe].clone();
+                        let starts = coordinator
+                            .send(move |coordinator| coordinator.restore_failed(late_miss))
+                            .await;
+                        baking.start(&mut tasks, &level, starts, &coordinator.waiting);
                     }
                     Ok(Step::Ran { recipe, status }) => {
                         debug!("Recipe finished: {status:?}");
@@ -230,6 +263,12 @@ pub async fn bake(
                         }
                     }
                 },
+                // Last, while recipes are ready or waiting or a released grant is still in the
+                // ledger, a look for slots that other bake processes freed.
+                _ = poll.tick(), if coordinator.has_work_for_polls => {
+                    let starts = coordinator.send(Coordinator::poll).await;
+                    baking.start(&mut tasks, &level, starts, &coordinator.waiting);
+                },
             }
         }
         debug!("Finished processing level {level_idx} tasks.");
@@ -237,8 +276,7 @@ pub async fn bake(
         // Centralized fast-fail bail for the current level.
         let fast_failed = project.config.fast_fail && !overall_success;
         let unstopped = if fast_failed {
-            coordinator.cancel();
-            let unstopped = cancel_level(commands, &mut tasks).await;
+            let unstopped = cancel_run(&mut coordinator, commands, &mut tasks).await;
             finish_cancelled(&level);
             unstopped
         } else {
@@ -247,20 +285,202 @@ pub async fn bake(
         report_level_problems(&task_panics, &unstopped);
         if fast_failed {
             commands.report_cpu_grants();
+            coordinator.report_waited();
             handle_fast_fail_for_level(&execution_results, level_idx)?;
         }
     }
 
+    coordinator.send(leave).await;
     commands.report_cpu_grants();
+    coordinator.report_waited();
     // Final error reporting based on execution_results.
     process_final_results(&execution_results, overall_success)?;
 
     Ok(())
 }
 
-/// Sizes every recipe's CPU request to the process's `capacity`: a missing ceiling becomes
-/// the capacity, and a floor or ceiling above it is lowered to it. In verbose mode, prints
-/// each recipe whose floor was lowered, with its declared floor and the floor used.
+/// How often a process with recipes ready or waiting to start, or with a released grant still
+/// in the ledger, runs a ledger transaction, to see slots that other bake processes freed.
+const POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Work for the coordinator's thread.
+type CoordinatorJob = Box<dyn FnOnce(&mut Coordinator) + Send>;
+
+/// What the coordinator's thread answers to an event.
+struct CoordinatorReply {
+    starts: Vec<Start>,
+    idle: bool,
+    has_work_for_polls: bool,
+    waiting: BTreeSet<String>,
+    warning: Option<String>,
+}
+
+/// The run's [`Coordinator`], on a thread of its own: a ledger transaction can wait up to the
+/// ledger's busy timeout for another process's, which must never hold up a Tokio worker. The
+/// level loop sends the coordinator each event and awaits the recipes it admits.
+struct CoordinatorThread {
+    jobs: std::sync::mpsc::Sender<CoordinatorJob>,
+    /// Whether no recipe awaited an answer, waited to start or ran after the last event.
+    idle: bool,
+    /// Whether a poll had work to do after the last event.
+    has_work_for_polls: bool,
+    /// The recipes waiting for machine slots after the last event.
+    waiting: BTreeSet<String>,
+    /// Since when a recipe of the run has been waiting for machine slots, while one is.
+    waiting_since: Option<Instant>,
+    /// How long at least one recipe of the run waited for machine slots, once one has.
+    waited: Option<Duration>,
+    /// Whether the first wait of the run prints a line saying so, which it does once.
+    wait_notice: bool,
+    progress: MultiProgress,
+}
+
+impl CoordinatorThread {
+    /// Starts the thread, which ends, dropping the coordinator, once this is dropped.
+    fn spawn(
+        mut coordinator: Coordinator,
+        progress: MultiProgress,
+        wait_notice: bool,
+    ) -> std::io::Result<Self> {
+        let (jobs, received) = std::sync::mpsc::channel::<CoordinatorJob>();
+        std::thread::Builder::new()
+            .name("machine-ledger".to_owned())
+            .spawn(move || {
+                for job in received {
+                    job(&mut coordinator);
+                }
+            })?;
+        Ok(CoordinatorThread {
+            jobs,
+            idle: true,
+            has_work_for_polls: false,
+            waiting: BTreeSet::new(),
+            waiting_since: None,
+            waited: None,
+            wait_notice,
+            progress,
+        })
+    }
+
+    /// Runs `event` on the coordinator and returns the recipes it admitted. Prints the
+    /// coordinator's warning about a lost machine ledger above the progress bars.
+    async fn send(
+        &mut self,
+        event: impl FnOnce(&mut Coordinator) -> Vec<Start> + Send + 'static,
+    ) -> Vec<Start> {
+        let (starts, warning) = self.send_holding_warning(event).await;
+        if let Some(warning) = warning {
+            self.warn(&warning);
+        }
+        starts
+    }
+
+    /// Runs `event` like [`Self::send`], but hands back the coordinator's warning instead of
+    /// printing it.
+    async fn send_holding_warning(
+        &mut self,
+        event: impl FnOnce(&mut Coordinator) -> Vec<Start> + Send + 'static,
+    ) -> (Vec<Start>, Option<String>) {
+        let (reply_tx, reply) = oneshot::channel();
+        let job: CoordinatorJob = Box::new(move |coordinator| {
+            let starts = event(coordinator);
+            // The run may have stopped waiting; nothing reads the reply then.
+            let _ = reply_tx.send(CoordinatorReply {
+                starts,
+                idle: coordinator.is_idle(),
+                has_work_for_polls: coordinator.has_work_for_polls(),
+                waiting: coordinator.waiting_recipes(),
+                warning: coordinator.take_warning(),
+            });
+        });
+        let reply = match self.jobs.send(job) {
+            Ok(()) => reply.await.ok(),
+            Err(_) => None,
+        }
+        .expect("the coordinator's thread ended while the run uses it");
+        self.idle = reply.idle;
+        self.has_work_for_polls = reply.has_work_for_polls;
+        self.note_waiting(reply.waiting);
+        (reply.starts, reply.warning)
+    }
+
+    /// Takes the recipes waiting for machine slots after an event. The time from one event to
+    /// the next counts as waited when a recipe was waiting after the first, however many were.
+    /// The run's first wait prints the notice, when it prints one.
+    fn note_waiting(&mut self, waiting: BTreeSet<String>) {
+        let now = Instant::now();
+        if let Some(since) = self.waiting_since.take() {
+            *self.waited.get_or_insert_default() += now - since;
+        }
+        if !waiting.is_empty() {
+            self.waiting_since = Some(now);
+            if self.waited.is_none() && self.wait_notice {
+                self.progress.suspend(|| {
+                    let _ = writeln!(
+                        std::io::stdout(),
+                        "Waiting for machine slots held by other bake processes..."
+                    );
+                });
+            }
+            self.waited.get_or_insert_default();
+        }
+        self.waiting = waiting;
+    }
+
+    /// Prints how long the run waited for machine slots, when it did. Ignores a failed write.
+    fn report_waited(&self) {
+        if let Some(waited) = self.waited {
+            let _ = writeln!(
+                std::io::stdout(),
+                "Waited {:.1}s for machine slots",
+                waited.as_secs_f64()
+            );
+        }
+    }
+
+    /// Prints a warning above the progress bars. Ignores a failed write, like the run's other
+    /// reports.
+    fn warn(&self, warning: &str) {
+        self.progress.suspend(|| {
+            let _ = writeln!(std::io::stderr(), "{warning}");
+        });
+    }
+}
+
+/// Cancels the run, on SIGINT, SIGTERM or a fast-fail: withdraws the coordinator's waiting and
+/// ready recipes, stops the level's commands with [`cancel_level`], then leaves the machine
+/// ledger. A warning that the withdrawal lost the ledger is printed only once the commands are
+/// stopped, since a write to a standard error nobody reads would hold that up. Returns the
+/// process groups the cancel could not empty.
+async fn cancel_run<T: 'static>(
+    coordinator: &mut CoordinatorThread,
+    commands: &Commands,
+    tasks: &mut JoinSet<T>,
+) -> Vec<libc::pid_t> {
+    let (_, warning) = coordinator
+        .send_holding_warning(|coordinator| {
+            coordinator.cancel();
+            Vec::new()
+        })
+        .await;
+    let unstopped = cancel_level(commands, tasks).await;
+    if let Some(warning) = warning {
+        coordinator.warn(&warning);
+    }
+    coordinator.send(leave).await;
+    unstopped
+}
+
+/// Leaves the shared machine ledger, once no command of the run is running any more.
+fn leave(coordinator: &mut Coordinator) -> Vec<Start> {
+    coordinator.leave();
+    Vec::new()
+}
+
+/// Sizes every recipe's CPU request to `capacity`, the most cores one recipe of the process
+/// may be granted: a missing ceiling becomes `capacity`, and a floor or ceiling above it is
+/// lowered to it. In verbose mode, prints each recipe whose floor was lowered, with its
+/// declared floor and the floor used.
 fn size_requests(
     execution_plan: &[Vec<Recipe>],
     capacity: u32,
@@ -278,7 +498,7 @@ fn size_requests(
         if verbose && sized.floor < declared.floor {
             println_recipe(
                 &format!(
-                    "CPU floor {} lowered to {} to fit this process's capacity",
+                    "CPU floor {} lowered to {} to fit the cores this process may grant",
                     declared.floor, sized.floor
                 ),
                 &recipe_fqn,
@@ -381,13 +601,16 @@ impl Baking {
         });
     }
 
-    /// Runs each admitted recipe's command with its grant, each in a task of `tasks`.
+    /// Shows which recipes of the level are `waiting` for machine slots, then runs each
+    /// admitted recipe's command with its grant, each in a task of `tasks`.
     fn start(
         &self,
         tasks: &mut JoinSet<Step>,
         level: &BTreeMap<String, LevelRecipe>,
         starts: Vec<Start>,
+        waiting: &BTreeSet<String>,
     ) {
+        show_waiting(level, waiting);
         for Start { recipe, cores } in starts {
             let entry = &level[&recipe];
             let (baking, recipe_to_run) = (self.clone(), entry.recipe.clone());
@@ -398,6 +621,22 @@ impl Baking {
                         .await;
                 Step::Ran { recipe, status }
             });
+        }
+    }
+}
+
+/// Sets the spinner of each recipe of `level` that is `waiting` for machine slots to say so,
+/// and returns the spinner of each recipe that stopped waiting to its plain text.
+fn show_waiting(level: &BTreeMap<String, LevelRecipe>, waiting: &BTreeSet<String>) {
+    for (recipe_fqn, entry) in level {
+        let Some(pb) = entry.progress_bar.as_ref() else {
+            continue;
+        };
+        let waiting_text = format!("Baking recipe {recipe_fqn}... (waiting for machine slots)");
+        if waiting.contains(recipe_fqn) {
+            pb.set_message(waiting_text);
+        } else if pb.message() == waiting_text {
+            pb.set_message(format!("Baking recipe {recipe_fqn}..."));
         }
     }
 }
@@ -1275,6 +1514,51 @@ mod tests {
             config_path: dir.path().join("cookbook.yml"),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn test_show_waiting_marks_waiting_recipes_and_restores_those_that_stop_waiting() {
+        let dir = TempDir::new().unwrap();
+        let level: BTreeMap<String, LevelRecipe> = ["app:a", "app:b", "app:c"]
+            .into_iter()
+            .map(|name| {
+                let bar = ProgressBar::hidden().with_message(format!("Baking recipe {name}..."));
+                let entry = LevelRecipe {
+                    recipe: recipe(&dir, "true"),
+                    progress_bar: Some(bar),
+                };
+                (name.to_owned(), entry)
+            })
+            .collect();
+        let message = |name: &str| level[name].progress_bar.as_ref().unwrap().message();
+        // "app:c" runs, so its text is its own.
+        level["app:c"]
+            .progress_bar
+            .as_ref()
+            .unwrap()
+            .set_message("Baking recipe app:c... (running)");
+
+        show_waiting(
+            &level,
+            &BTreeSet::from(["app:a".to_owned(), "app:b".to_owned()]),
+        );
+        assert_eq!(
+            message("app:a"),
+            "Baking recipe app:a... (waiting for machine slots)"
+        );
+        assert_eq!(
+            message("app:b"),
+            "Baking recipe app:b... (waiting for machine slots)"
+        );
+
+        // "app:b" left the waiters without starting.
+        show_waiting(&level, &BTreeSet::from(["app:a".to_owned()]));
+        assert_eq!(
+            message("app:a"),
+            "Baking recipe app:a... (waiting for machine slots)"
+        );
+        assert_eq!(message("app:b"), "Baking recipe app:b...");
+        assert_eq!(message("app:c"), "Baking recipe app:c... (running)");
     }
 
     #[test_case::test_case(&[], None ; "no grant above 1")]

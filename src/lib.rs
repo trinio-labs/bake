@@ -23,6 +23,11 @@ use clap::{Parser, ValueEnum};
 use console::Term;
 use env_logger::Env;
 use indexmap::IndexMap;
+use machine::{
+    ledger::{Handle, LedgerError},
+    process::{SharedLedger, ledger_warning},
+};
+use project::config::MachineSettings;
 use std::{
     collections::BTreeSet,
     fmt::Write as _,
@@ -1037,6 +1042,13 @@ fn generate_skill_args_from_args(args: &Args) -> Option<GenerateSkillArgs> {
 }
 
 pub async fn run_bake(args: Args) -> anyhow::Result<()> {
+    run_bake_with_home(args, dirs::home_dir()).await
+}
+
+/// [`run_bake`] with `home` standing in for the user's home directory, which holds the user
+/// settings file and the machine ledger, so that a caller in a test process keeps away from
+/// the real ones without changing the process's environment.
+pub async fn run_bake_with_home(args: Args, home: Option<PathBuf>) -> anyhow::Result<()> {
     let bake_path = resolve_bake_path(&args.path)?;
     let variables = parse_variables(&args.vars);
     let config = ProjectLoadConfig::from_args(&args, variables.clone());
@@ -1153,6 +1165,15 @@ pub async fn run_bake(args: Args) -> anyhow::Result<()> {
         .config
         .process_capacity(inherited_bake_cpus.as_deref())
         .map_err(anyhow::Error::msg)?;
+    let no_machine_limit =
+        std::env::var_os(NO_MACHINE_LIMIT_ENV).map(|raw| raw.to_string_lossy().into_owned());
+    let machine_settings = MachineSettings::resolve(
+        home.as_deref(),
+        no_machine_limit.as_deref(),
+        inherited_bake_cpus.as_deref(),
+        std::thread::available_parallelism().map_or(1, std::num::NonZero::get),
+    )
+    .map_err(anyhow::Error::msg)?;
 
     // Handle cache override options
     if args.skip_cache {
@@ -1296,8 +1317,72 @@ pub async fn run_bake(args: Args) -> anyhow::Result<()> {
         }
     };
 
+    let shared_ledger = match machine_settings {
+        MachineSettings::NoSlots => None,
+        MachineSettings::Slots {
+            machine_limit,
+            overcommit_factor,
+        } => {
+            let capacity = u32::try_from(process_capacity).unwrap_or(u32::MAX);
+            tokio::task::spawn_blocking(move || {
+                join_machine_ledger(home, machine_limit, overcommit_factor, capacity)
+            })
+            .await?
+        }
+    };
+
     // Execute recipes
-    baker::bake(project, cache, execution_plan, false, process_capacity).await
+    baker::bake(
+        project,
+        cache,
+        execution_plan,
+        false,
+        process_capacity,
+        shared_ledger,
+    )
+    .await
+}
+
+/// The environment variable whose non-empty value makes a bake process take no machine slots.
+const NO_MACHINE_LIMIT_ENV: &str = "BAKE_NO_MACHINE_LIMIT";
+
+/// How long joining the machine ledger keeps trying while the ledger is busy.
+const JOIN_LEDGER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Joins the machine ledger in `home/.bake`. When it cannot be used, or is still busy after
+/// [`JOIN_LEDGER_TIMEOUT`], prints a warning and returns `None`, so the run carries on without
+/// the machine limit.
+fn join_machine_ledger(
+    home: Option<PathBuf>,
+    machine_limit: u32,
+    overcommit_factor: f64,
+    capacity: u32,
+) -> Option<SharedLedger> {
+    let Some(dir) = home.map(|home| home.join(".bake")) else {
+        eprintln!(
+            "Warning: no home directory holds the machine ledger; this run carries on without the machine limit."
+        );
+        return None;
+    };
+    let deadline = std::time::Instant::now() + JOIN_LEDGER_TIMEOUT;
+    loop {
+        match Handle::open(&dir, machine_limit, overcommit_factor, capacity) {
+            Ok(handle) => {
+                return Some(SharedLedger {
+                    handle,
+                    dir,
+                    machine_limit,
+                });
+            }
+            Err(LedgerError::Busy) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(error) => {
+                eprintln!("{}", ledger_warning(&dir, &error));
+                return None;
+            }
+        }
+    }
 }
 
 /// Write recipe names to an arbitrary writer (for testability)
