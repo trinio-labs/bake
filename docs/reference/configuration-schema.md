@@ -223,7 +223,7 @@ overrides:
 **`config.reservedThreads`** (optional, integer, default: 1)
 - Cores left free: the effective `maxParallel` is at most the CPU cores minus this value, except that it is never below 1
 
-**`config.fastFail`** (optional, boolean, default: true when `bake.yml` has no `config` section, false when it has one without `fastFail`; `-f`/`--fail-fast` turns it on)
+**`config.fastFail`** (optional, boolean, default: false; `-f`/`--fail-fast` turns it on)
 - Stop execution on first recipe failure, together with every running command and the processes in its process group (SIGTERM, then SIGKILL after 5 seconds)
 - When false, continues running independent recipes
 

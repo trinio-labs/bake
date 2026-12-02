@@ -1,5 +1,11 @@
 # Bake
 
+## Unreleased
+
+### Fixed
+
+- **`fastFail` defaults to off everywhere** - A `bake.yml` with no `config` section now runs with `fastFail` off, as one whose `config` section omits `fastFail` already did. In v2.5.0 and earlier the first ran with `fastFail` on and the second with it off. Set `fastFail: true` or pass `-f` to stop at the first failure.
+
 ## v2.5.0 - 2026-12-02
 
 ### Added

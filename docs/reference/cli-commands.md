@@ -107,14 +107,10 @@ bake --dry-run --verbose frontend:build
 
 **`-f, --fail-fast`**
 
-Stop execution on first error (overrides project configuration):
+Stop execution on first error, even when `fastFail` is off in the project configuration:
 
 ```bash
-# Stop on first failure
 bake --fail-fast
-
-# Continue despite failures (opposite)
-bake --no-fail-fast
 ```
 
 **`-j, --jobs <JOBS>`**

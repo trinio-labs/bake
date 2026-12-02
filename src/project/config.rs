@@ -408,7 +408,7 @@ impl Default for ToolConfig {
         Self {
             max_parallel: max_parallel_default(),
             reserved_threads: reserved_threads_default(),
-            fast_fail: true,
+            fast_fail: false,
             verbose: false,
             cache: CacheConfig::default(),
             clean_environment: false,
@@ -617,12 +617,23 @@ prerelease: true
         assert!(config.max_parallel > 0); // Should be calculated from available parallelism
         assert_eq!(config.reserved_threads, 1); // Default reserved threads
         assert!(!config.verbose);
-        assert!(config.fast_fail);
+        assert!(!config.fast_fail);
         assert!(config.min_version.is_none());
 
         // Check nested defaults
         assert!(config.cache.local.enabled);
         assert!(config.update.enabled);
+    }
+
+    /// A `bake.yml` without a `config` section and one whose `config` section
+    /// omits a key must resolve to the same value for it.
+    #[test]
+    fn test_tool_config_default_matches_empty_config_section() {
+        let from_default = ToolConfig::default();
+        let from_empty: ToolConfig = serde_yaml::from_str("{}").unwrap();
+        assert_eq!(from_default.fast_fail, from_empty.fast_fail);
+        assert_eq!(from_default.verbose, from_empty.verbose);
+        assert_eq!(from_default.reserved_threads, from_empty.reserved_threads);
     }
 
     #[test]

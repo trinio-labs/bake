@@ -91,7 +91,7 @@ my-project/
 #### Tool Configuration
 
 - **`maxParallel`** - Maximum cores granted to running recipe commands at once, so a recipe that declares no `cpus` counts as one (default: CPU cores - 1, never below 1). `-j`/`--jobs` overrides it. See [CPU requests and the machine limit](#cpu-requests-and-the-machine-limit)
-- **`fastFail`** - Stop all execution on first failure, including the commands already running (default: `true`)
+- **`fastFail`** - Stop all execution on first failure, including the commands already running (default: `false`; `-f` turns it on)
 - **`verbose`** - Enable detailed output (default: `false`)
 - **`cleanEnvironment`** - Run recipes with clean environment variables (default: `false`)
 - **`minVersion`** - Minimum Bake version required (default: none)
