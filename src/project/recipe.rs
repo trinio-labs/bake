@@ -227,8 +227,19 @@ impl Recipe {
         if let Some(cache) = &self.cache
             && !cache.inputs.is_empty()
         {
+            // A named file is read directly: walking its directory to find it would visit every
+            // file beside it, which at a project root is the whole tree.
+            let (named, globs): (Vec<String>, Vec<String>) = cache
+                .inputs
+                .iter()
+                .cloned()
+                .partition(|input| !is_glob(unquote(input)));
+            for input in &named {
+                self.hash_named_file(unquote(input), &cookbook_dir, &mut file_hashes);
+            }
+
             // Group patterns by their walk roots (performance optimization)
-            let pattern_groups = self.group_patterns_by_walk_root(&cache.inputs, &cookbook_dir)?;
+            let pattern_groups = self.group_patterns_by_walk_root(&globs, &cookbook_dir)?;
 
             // Process each group with simplified canonical path logic
             for (walk_root, patterns) in pattern_groups {
@@ -288,6 +299,13 @@ impl Recipe {
         cookbook_dir: &Path,
         file_hashes: &mut BTreeMap<PathBuf, String>,
     ) -> anyhow::Result<()> {
+        // Every path the walk yields is matched as it comes, so the root must be canonical; a
+        // root that cannot be resolved has nothing to walk.
+        let Ok(walk_root) = walk_root.canonicalize() else {
+            return Ok(());
+        };
+        let walk_root = walk_root.as_path();
+
         // Convert patterns to canonical absolute patterns for matching
         let canonical_patterns = self.resolve_patterns_to_canonical(patterns, cookbook_dir)?;
 
@@ -320,50 +338,29 @@ impl Recipe {
             )
         })?;
 
-        // Walk files from the root
+        // Walk files from the root. Hidden files count as inputs, but git's own metadata (a
+        // repository's `.git` directory, or a linked worktree's `.git` file) never does, and a
+        // repository's `.git` directory can hold far more files than the tree it tracks.
         let mut walk_builder = WalkBuilder::new(walk_root);
-        let walker = walk_builder.hidden(false).build();
+        let walker = walk_builder
+            .hidden(false)
+            .filter_entry(|entry| entry.file_name() != ".git")
+            .build();
 
         for result in walker {
             match result {
                 Ok(entry) => {
-                    let path = entry.path();
-                    if !entry.file_type().unwrap().is_file() {
+                    if !entry
+                        .file_type()
+                        .is_some_and(|file_type| file_type.is_file())
+                    {
                         continue;
                     }
-
-                    // Convert file path to canonical for matching
-                    let canonical_file = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-
-                    if globset.is_match(&canonical_file) {
-                        // Calculate relative path from cookbook_dir for consistent hash keys
-                        let relative_key =
-                            if let Ok(rel) = canonical_file.strip_prefix(cookbook_dir) {
-                                rel.to_path_buf()
-                            } else if let Some(rel) = diff_paths(&canonical_file, cookbook_dir) {
-                                rel
-                            } else {
-                                canonical_file.clone()
-                            };
-
-                        debug!("Hashing file: {canonical_file:?} (key: {relative_key:?})");
-
-                        let mut hasher = blake3::Hasher::new();
-                        let mut file = match std::fs::File::open(&canonical_file) {
-                            Ok(file) => file,
-                            Err(err) => {
-                                warn!("Error opening file {canonical_file:?}: {err}");
-                                continue;
-                            }
-                        };
-                        let mut buf = Vec::new();
-                        if let Err(err) = file.read_to_end(&mut buf) {
-                            warn!("Error reading file {canonical_file:?}: {err}");
-                            continue;
-                        }
-                        hasher.update(buf.as_slice());
-                        let hash = hasher.finalize();
-                        file_hashes.insert(relative_key, hash.to_string());
+                    // The walk root is canonical and the walk follows no symbolic links, so
+                    // every path it yields is canonical already.
+                    let canonical_file = entry.path();
+                    if globset.is_match(canonical_file) {
+                        hash_file(canonical_file, cookbook_dir, file_hashes);
                     }
                 }
                 Err(err) => {
@@ -375,6 +372,30 @@ impl Recipe {
         Ok(())
     }
 
+    /// Hashes the file an input names without a glob, resolved against the cookbook directory.
+    /// A path that does not exist, is not a file, or is itself a symbolic link adds nothing, as
+    /// the walk for a glob yields no symbolic links.
+    fn hash_named_file(
+        &self,
+        input: &str,
+        cookbook_dir: &Path,
+        file_hashes: &mut BTreeMap<PathBuf, String>,
+    ) {
+        let path = cookbook_dir.join(input);
+        let is_link = path
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.file_type().is_symlink());
+        if is_link {
+            return;
+        }
+        let Ok(canonical_file) = path.canonicalize() else {
+            return;
+        };
+        if canonical_file.is_file() {
+            hash_file(&canonical_file, cookbook_dir, file_hashes);
+        }
+    }
+
     /// Converts input patterns to canonical absolute patterns for consistent matching.
     fn resolve_patterns_to_canonical(
         &self,
@@ -384,18 +405,7 @@ impl Recipe {
         let mut canonical_patterns = Vec::new();
 
         for pattern in patterns {
-            // Strip surrounding quotes (both single and double) that might come from
-            // YAML serialization, especially when helpers return quoted patterns
-            let trimmed = pattern.trim();
-            let unquoted = if (trimmed.starts_with('\'') && trimmed.ends_with('\''))
-                || (trimmed.starts_with('"') && trimmed.ends_with('"'))
-            {
-                &trimmed[1..trimmed.len() - 1]
-            } else {
-                trimmed
-            };
-
-            let pattern_path = PathBuf::from(unquoted);
+            let pattern_path = PathBuf::from(unquote(pattern));
             let resolved_pattern = if pattern_path.is_absolute() {
                 pattern_path
             } else {
@@ -482,10 +492,57 @@ impl Recipe {
     }
 }
 
+/// Strips the quotes, single or double, that YAML serialization can leave around an input,
+/// especially one a helper returns.
+fn unquote(input: &str) -> &str {
+    let trimmed = input.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('\'') && trimmed.ends_with('\''))
+            || (trimmed.starts_with('"') && trimmed.ends_with('"')))
+    {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    }
+}
+
+/// Whether an input holds glob syntax, as opposed to naming one path.
+fn is_glob(input: &str) -> bool {
+    input.contains(['*', '?', '[', ']', '{', '}', '\\'])
+}
+
+/// Hashes the file at `canonical_file` into `file_hashes`, keyed by its path relative to
+/// `cookbook_dir` so the key does not depend on where the project is checked out.
+fn hash_file(
+    canonical_file: &Path,
+    cookbook_dir: &Path,
+    file_hashes: &mut BTreeMap<PathBuf, String>,
+) {
+    let relative_key = if let Ok(rel) = canonical_file.strip_prefix(cookbook_dir) {
+        rel.to_path_buf()
+    } else if let Some(rel) = diff_paths(canonical_file, cookbook_dir) {
+        rel
+    } else {
+        canonical_file.to_path_buf()
+    };
+
+    debug!("Hashing file: {canonical_file:?} (key: {relative_key:?})");
+
+    let mut buf = Vec::new();
+    let read = std::fs::File::open(canonical_file).and_then(|mut file| file.read_to_end(&mut buf));
+    if let Err(err) = read {
+        warn!("Error reading file {canonical_file:?}: {err}");
+        return;
+    }
+    file_hashes.insert(relative_key, blake3::hash(&buf).to_string());
+}
+
 #[cfg(test)]
 mod tests {
 
     use std::collections::HashSet;
+
+    use test_case::test_case;
 
     use super::*;
 
@@ -671,6 +728,126 @@ inputs:
         assert_eq!(hash1, hash2, "Complex path hash should be reproducible");
     }
 
+    /// A recipe of a cookbook at `dir` whose cache inputs are `inputs`.
+    fn recipe_with_inputs(dir: &Path, inputs: &[&str]) -> Recipe {
+        Recipe {
+            name: String::from("build"),
+            cookbook: String::from("app"),
+            project_root: dir.to_path_buf(),
+            config_path: dir.join("cookbook.yml"),
+            description: None,
+            tags: vec![],
+            dependencies: None,
+            environment: vec![],
+            variables: IndexMap::new(),
+            overrides: BTreeMap::new(),
+            processed_variables: IndexMap::new(),
+            run: String::from("true"),
+            cache: Some(RecipeCacheConfig {
+                inputs: inputs.iter().map(|input| input.to_string()).collect(),
+                ..Default::default()
+            }),
+            template: None,
+            parameters: BTreeMap::new(),
+            run_status: RunStatus::default(),
+            cpus: None,
+        }
+    }
+
+    fn write(path: &Path, content: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+
+    #[test_case(".git/objects/ab/cdef" ; "a repository's git directory")]
+    #[test_case(".git" ; "a linked worktree's git file")]
+    fn test_git_metadata_never_changes_the_hash(git_path: &str) {
+        let dir = tempfile::TempDir::new().unwrap();
+        write(&dir.path().join(git_path), "one");
+        write(&dir.path().join("src/main.go"), "package main");
+        let recipe = recipe_with_inputs(dir.path(), &["**/*"]);
+        let before = recipe.get_self_hash().unwrap();
+
+        write(&dir.path().join(git_path), "two");
+
+        assert_eq!(recipe.get_self_hash().unwrap(), before);
+    }
+
+    #[test]
+    fn test_other_hidden_directories_still_change_the_hash() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        write(&dir.path().join(".config/settings.toml"), "one");
+        let recipe = recipe_with_inputs(dir.path(), &["**/*"]);
+        let before = recipe.get_self_hash().unwrap();
+
+        write(&dir.path().join(".config/settings.toml"), "two");
+
+        assert_ne!(recipe.get_self_hash().unwrap(), before);
+    }
+
+    #[test_case("gen.txt" ; "relative")]
+    #[test_case("ABSOLUTE/gen.txt" ; "absolute")]
+    fn test_a_named_input_file_is_hashed_even_when_gitignored(input: &str) {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        write(&dir.path().join(".gitignore"), "gen.txt\n");
+        write(&dir.path().join("gen.txt"), "one");
+        let input = input.replace("ABSOLUTE", &dir.path().to_string_lossy());
+        let recipe = recipe_with_inputs(dir.path(), &[&input]);
+        let before = recipe.get_self_hash().unwrap();
+
+        write(&dir.path().join("gen.txt"), "two");
+
+        assert_ne!(recipe.get_self_hash().unwrap(), before);
+    }
+
+    #[test]
+    fn test_a_named_input_hashes_the_same_as_a_glob_matching_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        write(&dir.path().join("go.mod"), "module app");
+        let named = recipe_with_inputs(dir.path(), &["go.mod"]);
+        let globbed = recipe_with_inputs(dir.path(), &["go.mo?"]);
+
+        assert_eq!(
+            named.get_self_hash().unwrap(),
+            globbed.get_self_hash().unwrap()
+        );
+    }
+
+    #[test_case("missing.txt" ; "a missing file")]
+    #[test_case("src" ; "a directory")]
+    fn test_a_named_input_that_is_not_a_file_adds_nothing(input: &str) {
+        let dir = tempfile::TempDir::new().unwrap();
+        write(&dir.path().join("src/main.go"), "package main");
+        let none = recipe_with_inputs(dir.path(), &[]);
+        let named = recipe_with_inputs(dir.path(), &[input]);
+
+        // A recipe whose inputs match nothing hashes like one with a cache and no inputs.
+        let mut empty = none.clone();
+        empty.cache.as_mut().unwrap().inputs = vec![];
+        assert_eq!(
+            named.get_self_hash().unwrap(),
+            empty.get_self_hash().unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test_case("link.txt" ; "named")]
+    #[test_case("*.txt" ; "globbed")]
+    fn test_a_symbolic_link_input_adds_nothing(input: &str) {
+        let dir = tempfile::TempDir::new().unwrap();
+        write(&dir.path().join("shared/data.txt"), "one");
+        std::fs::create_dir_all(dir.path().join("app")).unwrap();
+        std::os::unix::fs::symlink("../shared/data.txt", dir.path().join("app/link.txt")).unwrap();
+        let recipe = recipe_with_inputs(&dir.path().join("app"), &[input]);
+        let before = recipe.get_self_hash().unwrap();
+
+        write(&dir.path().join("shared/data.txt"), "two");
+
+        assert_eq!(recipe.get_self_hash().unwrap(), before);
+    }
+
     #[test]
     fn test_tags_default_empty() {
         // Test that tags default to empty vector
@@ -731,12 +908,12 @@ run: echo "test"
         CpuRequest::parse(raw.as_ref())
     }
 
-    #[test_case::test_case("~", 1, Some(1); "absent")]
-    #[test_case::test_case("4", 4, Some(4); "plain number")]
-    #[test_case::test_case("{min: 2, max: 6}", 2, Some(6); "min and max")]
-    #[test_case::test_case("{min: 3, max: 3}", 3, Some(3); "min equal to max")]
-    #[test_case::test_case("{min: 2}", 2, None; "min only leaves ceiling open")]
-    #[test_case::test_case("{max: 6}", 1, Some(6); "max only floors at one")]
+    #[test_case("~", 1, Some(1); "absent")]
+    #[test_case("4", 4, Some(4); "plain number")]
+    #[test_case("{min: 2, max: 6}", 2, Some(6); "min and max")]
+    #[test_case("{min: 3, max: 3}", 3, Some(3); "min equal to max")]
+    #[test_case("{min: 2}", 2, None; "min only leaves ceiling open")]
+    #[test_case("{max: 6}", 1, Some(6); "max only floors at one")]
     fn test_cpu_request_accepted(yaml: &str, floor: usize, ceiling: Option<usize>) {
         assert_eq!(parse_cpus(yaml), Ok(CpuRequest { floor, ceiling }));
     }
@@ -752,25 +929,25 @@ run: echo "test"
         );
     }
 
-    #[test_case::test_case("0", "0"; "zero")]
-    #[test_case::test_case("-2", "-2"; "negative")]
-    #[test_case::test_case("4.0", "4.0"; "float")]
-    #[test_case::test_case("1.5", "1.5"; "fraction")]
-    #[test_case::test_case("'4'", "'4'"; "string")]
-    #[test_case::test_case("[1, 2]", "1"; "sequence")]
-    #[test_case::test_case("{}", "{}"; "empty map")]
-    #[test_case::test_case("{min: 0}", "min 0"; "zero min")]
-    #[test_case::test_case("{max: -1}", "max -1"; "negative max")]
-    #[test_case::test_case("{min: 2.5}", "min 2.5"; "float min")]
-    #[test_case::test_case("{min: 6, max: 4}", "min 6 is above max 4"; "min above max")]
-    #[test_case::test_case("{min: 2, cores: 4}", "cores"; "unknown key")]
+    #[test_case("0", "0"; "zero")]
+    #[test_case("-2", "-2"; "negative")]
+    #[test_case("4.0", "4.0"; "float")]
+    #[test_case("1.5", "1.5"; "fraction")]
+    #[test_case("'4'", "'4'"; "string")]
+    #[test_case("[1, 2]", "1"; "sequence")]
+    #[test_case("{}", "{}"; "empty map")]
+    #[test_case("{min: 0}", "min 0"; "zero min")]
+    #[test_case("{max: -1}", "max -1"; "negative max")]
+    #[test_case("{min: 2.5}", "min 2.5"; "float min")]
+    #[test_case("{min: 6, max: 4}", "min 6 is above max 4"; "min above max")]
+    #[test_case("{min: 2, cores: 4}", "cores"; "unknown key")]
     fn test_cpu_request_refused(yaml: &str, named: &str) {
         let err = parse_cpus(yaml).unwrap_err();
         assert!(err.contains(named), "error {err:?} should name {named:?}");
     }
 
-    #[test_case::test_case("{min: 2}", 8, 2, 8; "min only takes the cap")]
-    #[test_case::test_case("{min: 2, max: 6}", 8, 2, 6; "declared ceiling kept")]
+    #[test_case("{min: 2}", 8, 2, 8; "min only takes the cap")]
+    #[test_case("{min: 2, max: 6}", 8, 2, 6; "declared ceiling kept")]
     fn test_cpu_request_with_ceiling(yaml: &str, cap: usize, floor: usize, ceiling: usize) {
         assert_eq!(
             parse_cpus(yaml).unwrap().with_ceiling(cap),
@@ -781,10 +958,10 @@ run: echo "test"
         );
     }
 
-    #[test_case::test_case("6", 4, 4, Some(4); "plain number lowered")]
-    #[test_case::test_case("{min: 2, max: 6}", 4, 2, Some(4); "ceiling lowered")]
-    #[test_case::test_case("{min: 2, max: 3}", 4, 2, Some(3); "below cap untouched")]
-    #[test_case::test_case("{min: 12}", 7, 7, None; "open ceiling stays open")]
+    #[test_case("6", 4, 4, Some(4); "plain number lowered")]
+    #[test_case("{min: 2, max: 6}", 4, 2, Some(4); "ceiling lowered")]
+    #[test_case("{min: 2, max: 3}", 4, 2, Some(3); "below cap untouched")]
+    #[test_case("{min: 12}", 7, 7, None; "open ceiling stays open")]
     fn test_cpu_request_clamped(yaml: &str, cap: usize, floor: usize, ceiling: Option<usize>) {
         assert_eq!(
             parse_cpus(yaml).unwrap().clamped(cap),

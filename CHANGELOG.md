@@ -26,6 +26,7 @@ Every change below alters how recipe commands behave for every user, whatever th
 ### Fixed
 
 - **`reservedThreads` can no longer stop a run** - The effective `maxParallel` is now at least 1 whatever `reservedThreads` is, so a run that previously hung with an effective value of 0 now runs.
+- **Computing cache keys no longer walks git's metadata or whole directories** - An input named without a glob, such as `go.mod`, is now read directly instead of found by walking every file in its directory, and the walk for a glob never enters a `.git` directory. In a repository whose `.git` holds a few hundred thousand files, each recipe with an input at the project root took over ten seconds to hash before any recipe ran, and now takes milliseconds. A glob that reached files under `.git` on its way through the tree no longer matches them (an input pointing into `.git` itself still counts), and a file named as an input is now hashed even when `.gitignore` excludes it or the input is quoted and points outside its cookbook, so the cache key of a recipe affected by any of these changes once.
 
 ## v2.4.0 - 2026-11-24
 
