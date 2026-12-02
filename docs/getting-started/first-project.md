@@ -56,8 +56,8 @@ variables:
 
 # Cookbooks are automatically discovered from cookbook.yml files
 config:
-  max_parallel: 6
-  fast_fail: true
+  maxParallel: 6
+  fastFail: true
   cache:
     local:
       enabled: true
@@ -536,7 +536,7 @@ overrides:
     environment: production
     build_mode: release
     deploy_target: production
-    max_parallel: 12
+    maxParallel: 12
   
   staging:
     environment: staging
@@ -609,7 +609,7 @@ recipes:
 
 **Recipes not running in parallel?**
 - Check for unnecessary dependencies
-- Increase `max_parallel` in config
+- Increase `maxParallel` in config
 
 **Cache not working?**
 - Verify `inputs` and `outputs` are correct

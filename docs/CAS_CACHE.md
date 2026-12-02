@@ -263,7 +263,6 @@ Since cache misses just result in re-execution (not failures), you can roll out 
   - **When required**: Always set this for team CI/CD environments or when using S3/GCS remote caches. Without it, anyone could craft valid manifests and inject malicious cached outputs.
   - **Requirements**: Minimum 16 bytes, recommended 32+ bytes for production use.
   - **Generate with**: `openssl rand -base64 32`
-- `BAKE_CACHE_DIR`: Override default cache location
 - `AWS_*`: AWS credentials for S3BlobStore
 - `GOOGLE_APPLICATION_CREDENTIALS`: GCP credentials for GcsBlobStore
 

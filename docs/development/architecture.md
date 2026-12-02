@@ -370,7 +370,7 @@ let project = TestProjectBuilder::new()
 
 ### Parallelism
 
-- **Recipe Execution**: Controlled by `max_parallel` setting and dependency graph
+- **Recipe Execution**: Controlled by the `maxParallel` setting and dependency graph
 - **Cache Operations**: Parallel uploads/downloads to remote caches
 - **File I/O**: Async operations using Tokio for non-blocking I/O
 

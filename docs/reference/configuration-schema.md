@@ -27,10 +27,11 @@ overrides:
 
 # Optional global configuration
 config:
-  max_parallel: number          # Maximum parallel recipes
-  fast_fail: boolean           # Stop on first failure
+  maxParallel: number          # Maximum cores granted to recipe commands at once
+  reservedThreads: number      # Cores kept free from maxParallel
+  fastFail: boolean           # Stop on first failure
   verbose: boolean             # Enable verbose output
-  clean_environment: boolean   # Use clean environment
+  cleanEnvironment: boolean   # Use clean environment
   minVersion: string           # Minimum Bake version
   
   cache:                       # Cache configuration
@@ -213,12 +214,16 @@ overrides:
 
 #### Tool Configuration
 
-**`config.max_parallel`** (optional, integer, default: CPU cores - 1)
+**`config.maxParallel`** (optional, integer, default: the machine's CPU cores)
 - Maximum cores granted to running recipe commands at once (`-j`/`--jobs` overrides it)
+- The effective value is the smaller of this and the CPU cores minus `reservedThreads`, and never below 1, so it is CPU cores - 1 (at least 1) by default
 - A recipe without `cpus` takes one core, so this is the number of commands for such recipes
 - At least 1; also the process capacity that bounds a recipe's `cpus`
 
-**`config.fast_fail`** (optional, boolean, default: true)
+**`config.reservedThreads`** (optional, integer, default: 1)
+- Cores left free: the effective `maxParallel` is at most the CPU cores minus this value, except that it is never below 1
+
+**`config.fastFail`** (optional, boolean, default: true when `bake.yml` has no `config` section, false when it has one without `fastFail`; `-f`/`--fail-fast` turns it on)
 - Stop execution on first recipe failure, together with every running command and the processes in its process group (SIGTERM, then SIGKILL after 5 seconds)
 - When false, continues running independent recipes
 
@@ -226,7 +231,7 @@ overrides:
 - Enable verbose output by default
 - Can be overridden by CLI flags
 
-**`config.clean_environment`** (optional, boolean, default: false)
+**`config.cleanEnvironment`** (optional, boolean, default: false)
 - Run recipes in clean environment (no inherited env vars)
 - When true, only explicitly listed environment variables are available
 
@@ -237,10 +242,10 @@ overrides:
 
 ```yaml
 config:
-  max_parallel: 6
-  fast_fail: false
+  maxParallel: 6
+  fastFail: false
   verbose: true
-  clean_environment: true
+  cleanEnvironment: true
   minVersion: "0.11.0"
 ```
 

@@ -486,7 +486,7 @@ Configure resource limits appropriately:
 # bake.yml
 config:
   # Tune for your system and workload
-  max_parallel: 6              # Balance CPU usage vs speed
+  maxParallel: 6              # Balance CPU usage vs speed
   
   cache:
     local:
@@ -508,12 +508,12 @@ Choose the right failure strategy:
 ```yaml
 # Development - fail fast for quick feedback
 config:
-  fast_fail: true
+  fastFail: true
   
 overrides:
   ci:
     # CI - run all tests even if some fail  
-    fast_fail: false
+    fastFail: false
 ```
 
 ### Meaningful Error Messages

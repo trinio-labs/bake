@@ -355,7 +355,7 @@ bake --show-plan
 
 **Solutions**:
 - If the output says `(waiting for machine slots)`, other bake processes hold the machine limit; raise `machineLimit` in `~/.bake/config.yaml` or set `BAKE_NO_MACHINE_LIMIT=1`
-- Increase `max_parallel` setting
+- Increase `maxParallel` setting
 - Reduce unnecessary dependencies  
 - Optimize input patterns for better caching
 - Use remote caching for shared builds
@@ -365,10 +365,53 @@ bake --show-plan
 **Problem**: Bake uses too much memory
 
 **Solutions**:
-- Reduce `max_parallel` setting
+- Reduce `maxParallel` setting
 - Use more specific input/output patterns
 - Clean up old cache files
 - Break large recipes into smaller ones
+
+## Machine Limit Issues
+
+### A Run Waits for Machine Slots
+
+**Problem**: Recipes show `(waiting for machine slots)`, or a captured run prints `Waiting for machine slots held by other bake processes...`
+
+The bake processes of your user, this one included, already hold the machine limit, the most cores granted at once across all of them. The waiting recipe starts once enough machine slots free up, in the order recipes began waiting, or earlier by idle admission when the machine is measured idle. A run that finishes after waiting ends with a line such as `Waited 12.0s for machine slots` (a cancelled run prints none). Nothing times out while it waits.
+
+**Solutions**:
+- Raise `machineLimit` in `~/.bake/config.yaml`, or set it to `off`
+- Run this one process outside the limit with `BAKE_NO_MACHINE_LIMIT=1 bake ...`
+- Lower the `cpus` floor of the recipe that waits, so it fits in fewer free slots
+
+### Bake Warns That It Runs Without the Machine Limit
+
+**Problem**: A run prints `Warning: the machine ledger in <home>/.bake cannot be used (...); this run carries on without the machine limit.`, with your home directory in place of `<home>`
+
+The shared state in `~/.bake/machine.db` (with one lock file per process under `~/.bake/machine/`) could not be opened or written, at start or mid-run, for example because `~/.bake` is not writable or `machine.db` was deleted. The run carries on, bounded only by its own `maxParallel`, and other bake processes stop counting it.
+
+**Solutions**:
+- Make `~/.bake` writable by your user; bake creates it and its contents as needed
+- Check the cause in parentheses for the underlying error
+
+### Bake Refuses to Start Because of `~/.bake/config.yaml`
+
+**Problem**: `Invalid user settings in <home>/.bake/config.yaml: ...` or `Cannot read <home>/.bake/config.yaml: ...`, with your home directory in place of `<home>`
+
+Bake reads only `machineLimit` (a whole number of at least 1, or `off`) and `overcommitFactor` (a number of at least 1.0) from that file, and refuses any other key or value before running a recipe, naming the setting and, for a bad value, its line.
+
+**Solutions**:
+- Fix the key or value the message names; keys are case-sensitive (`machineLimit`, not `machinelimit`)
+- Set `BAKE_NO_MACHINE_LIMIT=1` to run without reading the file at all
+
+### Commands Stop on Ctrl-C or Read No Input
+
+**Problem**: A recipe command is stopped when another recipe fails, or a command that reads standard input gets nothing
+
+Ctrl-C, a SIGTERM to bake and a failure with `fastFail` on stop every running recipe command and the processes it started (SIGTERM, then SIGKILL 5 seconds later). When bake itself runs at a terminal, recipe commands read an empty standard input, so none can stop the run waiting for input; input piped into bake still reaches them.
+
+**Solutions**:
+- Turn `fastFail` off to let independent recipes finish after a failure
+- Pipe the input into bake instead of typing it at the terminal
 
 ## Recipe Execution Issues
 
@@ -391,7 +434,7 @@ recipes:
 - Ensure required tools are installed
 - Add tool directories to PATH
 - Use absolute paths for commands
-- Set `clean_environment: false` if you need system PATH
+- Set `cleanEnvironment: false` if you need system PATH
 
 ### Environment Variable Issues
 

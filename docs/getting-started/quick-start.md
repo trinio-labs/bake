@@ -29,7 +29,7 @@ variables:
   version: "1.0.0"
 
 config:
-  max_parallel: 4
+  maxParallel: 4
   cache:
     local:
       enabled: true

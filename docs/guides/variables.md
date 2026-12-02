@@ -445,7 +445,7 @@ variables:
 variables:
   # Always provide defaults for optional configuration
   debug: false
-  max_parallel: 4
+  maxParallel: 4
   cache_enabled: true
   
   # Use environment variables with fallbacks

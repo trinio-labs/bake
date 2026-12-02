@@ -119,16 +119,16 @@ bake --no-fail-fast
 
 **`-j, --jobs <JOBS>`**
 
-Set maximum number of concurrent recipe executions:
+Set the most cores granted to running recipe commands at once, overriding `maxParallel`. A recipe without `cpus` takes one core, so for such recipes this is the number of commands running together:
 
 ```bash
-# Limit to 2 parallel jobs
+# At most 2 cores at once
 bake -j 2
 
-# Use all available CPU cores
+# Every CPU core, less reservedThreads (1 by default)
 bake -j $(nproc)
 
-# Single-threaded execution
+# One command at a time (a recipe with a larger floor is lowered to 1)
 bake -j 1
 ```
 
@@ -503,19 +503,14 @@ Bake looks for configuration files in this order:
 
 Bake respects these environment variables:
 
-- **`BAKE_CONFIG_PATH`** - Default path to configuration file
-- **`BAKE_CACHE_DIR`** - Override default cache directory
-- **`BAKE_LOG_LEVEL`** - Set log level (error, warn, info, debug)
-- **`BAKE_MAX_PARALLEL`** - Default parallel execution limit
-- **`BAKE_NO_UPDATE_CHECK`** - Disable automatic update checks
+- **`RUST_LOG`** - Log level of bake's own diagnostics (`error`, `warn`, `info`, `debug`, `trace`; default `warn`)
 - **`BAKE_NO_MACHINE_LIMIT`** - Any non-empty value exempts this process from the machine-wide CPU limit
 - **`BAKE_CPUS`** - Set by bake on each recipe command to its CPU grant. A bake started with it set keeps its own grants within that value
 
 ```bash
 # Use environment variables
-export BAKE_LOG_LEVEL=debug
-export BAKE_MAX_PARALLEL=4
-bake frontend:build
+RUST_LOG=debug bake frontend:build
+BAKE_NO_MACHINE_LIMIT=1 bake frontend:build
 ```
 
 ## Integration Examples
